@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 
 ROOT = Path(__file__).parents[1]
@@ -43,6 +44,24 @@ class SelectTests(unittest.TestCase):
         scored = [(0.1, 1)]
         self.assertEqual(value.select_evictions(scored, 0, 0, 3), [])
         self.assertEqual(value.select_evictions(scored, 3, 3, 3), [])
+
+
+class NoteHitsTests(unittest.TestCase):
+    class Block:
+        def __init__(self, block_id):
+            self.block_id = block_id
+
+    def test_none_single_and_list(self):
+        tracker = value.PrefixReuseTracker(tau_s=10)
+        value.note_hits(tracker, None)
+        value.note_hits(tracker, self.Block(1))
+        now = time.monotonic()
+        self.assertAlmostEqual(tracker.score(1, now=now), 1.0, places=3)
+        # vLLM returns a list when several groups share the hash.
+        value.note_hits(tracker, [self.Block(2), self.Block(3)])
+        now = time.monotonic()
+        self.assertGreater(tracker.score(2, now=now), 0)
+        self.assertGreater(tracker.score(3, now=now), 0)
 
 
 class TrackerTests(unittest.TestCase):

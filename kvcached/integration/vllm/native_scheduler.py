@@ -33,10 +33,9 @@ class NativeResidencyScheduler(Scheduler):
 
             def tracked_cached_block(block_hash, kv_cache_group_ids,
                                      _original=original, _tracker=tracker):
-                block = _original(block_hash, kv_cache_group_ids)
-                if block is not None:
-                    _tracker.note_hit(block.block_id)
-                return block
+                blocks = _original(block_hash, kv_cache_group_ids)
+                native_value.note_hits(_tracker, blocks)
+                return blocks
 
             pool.get_cached_block = tracked_cached_block
         try:

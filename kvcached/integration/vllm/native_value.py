@@ -45,6 +45,17 @@ def select_evictions(scored, limit, floor, cached_blocks):
     return [block_id for _, block_id in ordered[:budget]]
 
 
+def note_hits(tracker, blocks):
+    """Record a cache lookup that returned one block or a list of blocks."""
+    if blocks is None:
+        return
+    if isinstance(blocks, (list, tuple)):
+        for block in blocks:
+            tracker.note_hit(block.block_id)
+    else:
+        tracker.note_hit(blocks.block_id)
+
+
 class PrefixReuseTracker:
     """Time-since-last-use scores for cached blocks."""
 
