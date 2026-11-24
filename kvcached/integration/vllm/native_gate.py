@@ -9,8 +9,10 @@ the worker in one process, and the scheduler is the only place that can evict
 the prefix blocks whose pages retirement is allowed to release.
 """
 
+import hashlib
 import json
 import os
+import time
 
 _arena = None
 _owners = None
@@ -57,6 +59,74 @@ def pressure(threshold=None):
     except Exception:
         return True
     return budget <= 0 or charged >= budget * threshold
+
+
+def _instance_name():
+    try:
+        return str(_arena.instance_name)
+    except Exception:
+        return 'unknown'
+
+
+def _device_key():
+    try:
+        return str(_arena.operations.current_device_pci_bus_id())
+    except Exception:
+        try:
+            return str(_arena.device)
+        except Exception:
+            return 'default'
+
+
+def handoff_path():
+    digest = hashlib.sha1(_device_key().encode()).hexdigest()[:12]
+    directory = os.getenv('KVCACHED_NATIVE_HANDOFF_DIR', '/dev/shm')
+    return os.path.join(directory, 'kvcached-native-handoff-%s.json' % digest)
+
+
+def request_peer_release(bytes_=0, reason=''):
+    """Ask the other engine on this device to retire unowned pages now."""
+    if _arena is None:
+        return False
+    payload = dict(ts=time.time(), source=_instance_name(),
+                   bytes=int(bytes_), reason=str(reason)[:80])
+    path = handoff_path()
+    try:
+        temporary = path + '.tmp'
+        with open(temporary, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle)
+        os.replace(temporary, path)
+        return True
+    except Exception:
+        return False
+
+
+def peer_release_pending(ttl_s=None):
+    """Whether a fresh release request from another engine is outstanding."""
+    if _arena is None:
+        return False
+    try:
+        if ttl_s is None:
+            ttl_s = float(os.getenv('KVCACHED_NATIVE_HANDOFF_TTL_S', '30'))
+        with open(handoff_path(), encoding='utf-8') as handle:
+            payload = json.load(handle)
+        if payload.get('source') == _instance_name():
+            return False
+        return (time.time() - float(payload.get('ts', 0))) <= ttl_s
+    except Exception:
+        return False
+
+
+def clear_peer_release():
+    """Drop our own request once the page that needed it fit."""
+    try:
+        path = handoff_path()
+        with open(path, encoding='utf-8') as handle:
+            payload = json.load(handle)
+        if payload.get('source') == _instance_name():
+            os.unlink(path)
+    except Exception:
+        pass
 
 
 def reclaim_idle():

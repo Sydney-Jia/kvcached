@@ -9,9 +9,12 @@ back low.
 
 import ast
 import importlib.util
+import json
 import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 from types import SimpleNamespace as NS
 import time
 import unittest
@@ -132,6 +135,54 @@ class RegistrationTests(unittest.TestCase):
         self.assertGreater(min(install), max(validation))
 
 
+class HandoffArena(FakeArena):
+    def __init__(self, name):
+        super().__init__()
+        self.instance_name = name
+        self.device = "npu:0"
+        self.operations = NS(current_device_pci_bus_id=lambda: "dev-test")
+
+
+class HandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        os.environ["KVCACHED_NATIVE_HANDOFF_DIR"] = self.directory
+        os.environ["KVCACHED_NATIVE_HANDOFF_TTL_S"] = "30"
+
+    def tearDown(self):
+        gate.clear()
+        os.environ.pop("KVCACHED_NATIVE_HANDOFF_DIR", None)
+        os.environ.pop("KVCACHED_NATIVE_HANDOFF_TTL_S", None)
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def install(self, name):
+        gate.install(HandoffArena(name), FakeOwners({}))
+
+    def test_peer_sees_the_request_and_the_owner_clears_it(self):
+        self.install("engine-a")
+        self.assertTrue(gate.request_peer_release(1024, "test"))
+        # The writer never reacts to its own request.
+        self.assertFalse(gate.peer_release_pending())
+        self.install("engine-b")
+        self.assertTrue(gate.peer_release_pending())
+        self.install("engine-a")
+        gate.clear_peer_release()
+        self.install("engine-b")
+        self.assertFalse(gate.peer_release_pending())
+
+    def test_expired_request_is_ignored(self):
+        self.install("engine-a")
+        gate.request_peer_release()
+        path = gate.handoff_path()
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        payload["ts"] -= 3600
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        self.install("engine-b")
+        self.assertFalse(gate.peer_release_pending())
+
+
 class ScheduleTests(unittest.TestCase):
     def scheduler(self, rpc, epoch=1, pressure=False, probes=16):
         value = object.__new__(Scheduler)
@@ -142,7 +193,7 @@ class ScheduleTests(unittest.TestCase):
         value._gate_probe_epochs = probes
         value.kv_cache_manager = NS(coordinator=None)
         value.actions = []
-        value._release_cold_prefix = lambda: value.actions.append("evict")
+        value._release_cold_prefix = lambda limit=None: value.actions.append("evict")
         return value
 
     def run_schedule(self, value, tokens):

@@ -108,21 +108,25 @@ class NativeResidencyScheduler(Scheduler):
                     if self._gate_pressure:
                         self._release_cold_prefix()
             elif native_gate.installed():
+                # Another engine on this device ran out of pages and asked for
+                # a release; evict harder than the local pressure path would.
+                peer = native_gate.peer_release_pending()
+                limit = self._handoff_evict() if peer else None
                 if idle:
                     # Gated elastic mode maps only what a step requires, so
                     # retirement waits for an empty scheduling point where its
                     # fence costs nothing. Never evict on the assumption of
                     # pressure: retiring unowned pages may be enough, and each
                     # cold prefix eviction costs a recompute later.
-                    if native_gate.pressure():
+                    if native_gate.pressure() or peer:
                         native_gate.reclaim_idle()
-                    if native_gate.pressure():
+                    if native_gate.pressure() or peer:
                         # Cold prefixes still own their pages at this point.
-                        self._release_cold_prefix()
-                elif native_gate.pressure(0.9):
+                        self._release_cold_prefix(limit=limit)
+                elif peer or native_gate.pressure(0.9):
                     # Near the wall with no idle point: evicting cold prefixes
                     # is fence-free, and the worker's rejection path reclaims.
-                    self._release_cold_prefix()
+                    self._release_cold_prefix(limit=limit)
         self._kvcached_epoch += 1
         # The pinned multiprocess executor pickles SchedulerOutput, including
         # this side channel. Workers reject a missing/stale side channel rather
@@ -158,17 +162,24 @@ class NativeResidencyScheduler(Scheduler):
         self._gate_pressure = any(row.get('pressure') for row in rows)
         return sum(int(row.get('reclaimed') or 0) for row in rows)
 
-    def _release_cold_prefix(self):
-        """Evict the oldest idle prefix blocks while the ledger is tight.
+    def _handoff_evict(self):
+        try:
+            return max(1, int(os.getenv('KVCACHED_NATIVE_HANDOFF_EVICT', '64')))
+        except ValueError:
+            return 64
+
+    def _release_cold_prefix(self, limit=None):
+        """Evict idle prefix blocks while the ledger is tight.
 
         Only called at an empty scheduling point; the pages become unowned, so
         the idle retirement that follows can release them. Never touches active
         blocks, reuse watchers or hash aliases.
         """
-        try:
-            limit = int(os.getenv('KVCACHED_NATIVE_IDLE_PREFIX_EVICT', '8'))
-        except ValueError:
-            return 0
+        if limit is None:
+            try:
+                limit = int(os.getenv('KVCACHED_NATIVE_IDLE_PREFIX_EVICT', '8'))
+            except ValueError:
+                return 0
         if limit <= 0:
             return 0
         pool = self.kv_cache_manager.coordinator.block_pool

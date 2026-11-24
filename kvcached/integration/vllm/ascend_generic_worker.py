@@ -307,6 +307,20 @@ class NativeElasticWorker(NPUWorker):
         if self.native_mapped_revision != self.native_owners.revision:
             required = self.native_owners.required_pages()
             self._trace_residency('ensure-enter')
+            if (native_gate.installed() and self.native_elastic
+                    and native_gate.peer_release_pending()):
+                # The other engine on this device cannot map because our
+                # unowned pages still hold it. Retire them at this step
+                # boundary; the fence is paid once, not per token.
+                try:
+                    released = self.native_arena.transition(required)
+                    print('KVCACHED_NATIVE_PEER_RELEASE ' + json.dumps(dict(
+                        rank=self.rank,
+                        reclaimed_bytes=int(released.get('reclaimed_bytes', 0)))),
+                        flush=True)
+                except Exception as error:
+                    print('KVCACHED_NATIVE_PEER_RELEASE_FAILED '
+                          + repr(error)[:160], flush=True)
             if self.native_capacity_enabled:
                 # Admission has already materialized all candidate components
                 # on every TP rank. Do not attempt uncoordinated late growth.
@@ -429,7 +443,10 @@ class NativeElasticWorker(NPUWorker):
             reclaimed = False
             while True:
                 try:
-                    return self.native_arena.ensure(required)
+                    grown = self.native_arena.ensure(required)
+                    if reclaimed:
+                        native_gate.clear_peer_release()
+                    return grown
                 except (MemoryError, RuntimeError) as error:
                     if (not is_capacity_rejection(error)
                             or time.monotonic() >= deadline):
@@ -438,8 +455,9 @@ class NativeElasticWorker(NPUWorker):
                         # The scheduler evicts cold prefixes under pressure;
                         # their pages are still mapped. One synchronous
                         # transition turns that eviction into real capacity,
-                        # which is much cheaper than waiting for a peer.
+                        # and the handoff file asks the peer to do the same.
                         reclaimed = True
+                        native_gate.request_peer_release(reason='elastic-ensure')
                         try:
                             self.native_arena.transition(required)
                         except Exception:
