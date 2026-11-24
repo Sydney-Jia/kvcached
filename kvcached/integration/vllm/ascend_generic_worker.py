@@ -34,8 +34,15 @@ class NativeElasticWorker(NPUWorker):
         config = self.vllm_config
         if not self.use_v2_model_runner:
             raise ValueError("This adapter requires the native V2 allocation/view contract")
-        if config.model_config.enable_sleep_mode:
-            raise ValueError("Only one physical storage owner is permitted; disable sleep mode")
+        # The native arena owns the KV physical pages through VMM, while sleep
+        # mode offloads torch-allocated weights through CaMemAllocator. Both can
+        # coexist only if the allocator never touches the VMM pages; that has to
+        # be validated on hardware before the opt-in is used.
+        self.native_allow_sleep = os.getenv('KVCACHED_NATIVE_ALLOW_SLEEP', '0') == '1'
+        if config.model_config.enable_sleep_mode and not self.native_allow_sleep:
+            raise ValueError(
+                "Only one physical storage owner is permitted; disable sleep mode "
+                "or set KVCACHED_NATIVE_ALLOW_SLEEP=1 after validating coexistence")
         if config.scheduler_config.async_scheduling:
             raise ValueError("Queued execution needs an ownership-delivery protocol; use synchronous scheduling")
         if config.kv_transfer_config is not None:

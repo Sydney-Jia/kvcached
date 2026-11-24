@@ -8,7 +8,7 @@ import time
 from vllm.v1.core.kv_cache_utils import get_group_id
 from vllm.v1.core.sched.scheduler import Scheduler
 
-from kvcached.integration.vllm import native_gate
+from kvcached.integration.vllm import native_gate, native_value
 from kvcached.integration.vllm.native_residency import snapshot_ownership
 
 
@@ -22,6 +22,23 @@ class NativeResidencyScheduler(Scheduler):
         # directly; otherwise it asks every rank once per idle/pressure point.
         self._gate_rpc = None
         self._gate_pressure = False
+        # Optional value-density eviction: cached blocks are ordered by how
+        # long ago they were last useful instead of by queue position.
+        self._prefix_value = (native_value.PrefixReuseTracker()
+                              if native_value.enabled() else None)
+        if self._prefix_value is not None:
+            pool = self.kv_cache_manager.coordinator.block_pool
+            original = pool.get_cached_block
+            tracker = self._prefix_value
+
+            def tracked_cached_block(block_hash, kv_cache_group_ids,
+                                     _original=original, _tracker=tracker):
+                block = _original(block_hash, kv_cache_group_ids)
+                if block is not None:
+                    _tracker.note_hit(block.block_id)
+                return block
+
+            pool.get_cached_block = tracked_cached_block
         try:
             # Busy-mode probe period in scheduling epochs. It must not depend
             # on the previous sample, or pressure that rises mid-decode is
@@ -168,18 +185,32 @@ class NativeResidencyScheduler(Scheduler):
             while node is not None and node is not tail:
                 nodes.append(node)
                 node = node.next_free_block
+        tracker = self._prefix_value
+        now = time.monotonic()
+        candidates = []
         selected = set()
         for node in nodes:
             if (not node.is_null and node.ref_cnt == 0
                     and node.block_id not in pool._reuse_watchers
                     and (node.block_hash is not None
                          or aliases.get(node.block_id))):
-                selected.add(node.block_id)
-                if len(selected) >= limit:
-                    break
+                if tracker is None:
+                    selected.add(node.block_id)
+                    if len(selected) >= limit:
+                        break
+                else:
+                    # First sighting starts the idle clock; later hits reset it.
+                    tracker.observe(node.block_id, now)
+                    candidates.append((tracker.score(node.block_id, now),
+                                       node.block_id))
+        if tracker is not None:
+            selected = set(native_value.select_evictions(
+                candidates, limit, native_value.floor_blocks(), len(aliases)))
         if not selected:
             return 0
         pool.evict_blocks(selected)
+        if tracker is not None:
+            tracker.forget(selected)
         return len(selected)
 
     def update_from_output(self, *args, **kwargs):
