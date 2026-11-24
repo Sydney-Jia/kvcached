@@ -9,6 +9,21 @@ The serving adapter supplies device completion and initialization callbacks.
 from uuid import uuid4
 
 
+# Ascend driver status 207001 is ACL_ERROR_RT_MEMORY_ALLOCATION: the device is
+# out of memory. It is as retryable as the VMM budget rejection.
+CAPACITY_DRIVER_MARKERS = ('AscendCL error 207001',)
+
+
+def as_capacity_error(error):
+    """Normalise a device out-of-memory error to the capacity rejection prefix."""
+    text = str(error)
+    if text.startswith('capacity_exhausted:'):
+        return error
+    if any(marker in text for marker in CAPACITY_DRIVER_MARKERS):
+        return RuntimeError('capacity_exhausted: ' + text)
+    return error
+
+
 class PhysicalResidency:
     def __init__(self, operations, synchronize, initialize, fatal_errors=(), *, timed=None):
         self.operations = operations
@@ -86,6 +101,11 @@ class PhysicalResidency:
             for key, pages in pending.items():
                 self.uninitialized[key].difference_update(pages)
         except Exception as error:
+            # The Ascend driver reports a full device as 207001
+            # (ACL_ERROR_RT_MEMORY_ALLOCATION). Treat it like the VMM budget
+            # rejection so the allocator relief and the gate retry path can
+            # reclaim instead of killing the engine.
+            error = as_capacity_error(error)
             # Backend quarantine means a map or its rollback has uncertain
             # state. Rolling back other newly added pages does not repair it.
             if isinstance(error, self.fatal_errors):
@@ -104,7 +124,7 @@ class PhysicalResidency:
             except Exception as rollback:
                 self.poisoned = True
                 raise RuntimeError("Growth rollback failed; worker restart required") from rollback
-            raise
+            raise error
         total = sum(len(pages) * self.storages[key].page_bytes for key, pages in added.items())
         self.grown_bytes += total
         return total

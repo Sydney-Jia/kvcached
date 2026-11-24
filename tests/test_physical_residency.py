@@ -69,6 +69,17 @@ class PhysicalTest(unittest.TestCase):
             self.pool.register(NS(key=str(index), reservation_bytes=48,
                                   size_bytes=41, page_bytes=16), index)
 
+    def test_driver_out_of_memory_is_a_capacity_rejection(self):
+        def explode(pages, pool):
+            raise RuntimeError(
+                "physical page allocation failed in Ascend: AscendCL error 207001")
+
+        self.memory.map_to_kv_tensors_with_result = explode
+        with self.assertRaisesRegex(RuntimeError, "^capacity_exhausted:"):
+            self.pool.ensure({"0": {0}, "1": set()})
+        self.assertEqual(self.pool.status()["mapped_bytes"], 0)
+        self.assertFalse(self.pool.poisoned)
+
     def test_prefetch_maps_without_initializing_until_consumed(self):
         self.pool.prefetch({'0': {0, 16}, '1': {32}})
         # Speculative pages are mapped but deliberately not zeroed.
