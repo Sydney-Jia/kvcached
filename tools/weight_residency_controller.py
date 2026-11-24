@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright contributors to the kvcached project
+# SPDX-License-Identifier: Apache-2.0
+"""Decide when an elastic engine keeps or releases its weights.
+
+The controller lives outside the engines. It only reads vLLM metrics, accepts
+intent hints from the agent, and calls the engine's sleep API. It never touches
+KV pages or the residency ledger, so plain vLLM and the kvcached worker can use
+the same controller.
+
+    python tools/weight_residency_controller.py \
+        --engine llm=http://127.0.0.1:8031 \
+        --engine vlm=http://127.0.0.1:8040 \
+        --sleepable vlm --pressure-from llm \
+        --grace-s 30 --hold-s 60 --kv-threshold 0.6
+
+The agent calls ``POST /hint {"target": "vlm"}`` as soon as a tool call is
+recognised; the controller wakes the engine before the call is dispatched.
+"""
+
+import argparse
+import json
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def should_sleep(*, now, last_use, hold_until, grace_s, hold_s,
+                 running, kv_usage, kv_threshold, sleeping):
+    """Whether a sleepable engine may release its weights now."""
+    if sleeping:
+        return False
+    if running > 0:
+        return False
+    if now < last_use + grace_s:
+        return False
+    if now < hold_until or now < last_use + hold_s:
+        return False
+    return kv_usage >= kv_threshold
+
+
+class Engine:
+    def __init__(self, name, base, sleepable=False):
+        self.name = name
+        self.base = base.rstrip("/")
+        self.sleepable = sleepable
+
+    def _open(self, path, timeout, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self.base + path, data=data,
+                                         method=method)
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        return urllib.request.urlopen(request, timeout=timeout)
+
+    def post(self, path, timeout=300):
+        start = time.monotonic()
+        with self._open(path, timeout, method="POST", body=b"") as response:
+            body = response.read().decode()
+        return round(time.monotonic() - start, 3), body
+
+    def metrics(self):
+        with self._open("/metrics", 10) as response:
+            text = response.read().decode()
+        values = {}
+        for line in text.splitlines():
+            if line.startswith("#") or " " not in line:
+                continue
+            name, raw = line.rsplit(" ", 1)
+            if name.startswith("vllm:kv_cache_usage_perc"):
+                values["kv_usage"] = float(raw)
+            elif name.startswith("vllm:num_requests_running"):
+                values["running"] = float(raw)
+        return values
+
+    def is_sleeping(self):
+        with self._open("/is_sleeping", 10) as response:
+            return bool(json.loads(response.read()).get("is_sleeping"))
+
+
+class Controller:
+    def __init__(self, engines, pressure_from, grace_s, hold_s, kv_threshold,
+                 dry_run=False):
+        self.engines = {engine.name: engine for engine in engines}
+        self.pressure_from = pressure_from
+        self.grace_s = grace_s
+        self.hold_s = hold_s
+        self.kv_threshold = kv_threshold
+        self.dry_run = dry_run
+        self.lock = threading.Lock()
+        self.last_use = {name: time.monotonic() for name in self.engines}
+        self.hold_until = {name: 0.0 for name in self.engines}
+        self.sleeping = {name: False for name in self.engines}
+
+    def log(self, event, **fields):
+        print(json.dumps(dict(ts=round(time.time(), 3), event=event,
+                              **fields), ensure_ascii=False), flush=True)
+
+    def hint(self, target):
+        engine = self.engines.get(target)
+        if engine is None or not engine.sleepable:
+            self.log("hint-ignored", target=target)
+            return False
+        with self.lock:
+            now = time.monotonic()
+            self.last_use[target] = now
+            if self.sleeping[target]:
+                if self.dry_run:
+                    self.log("wake-dry-run", target=target)
+                else:
+                    try:
+                        seconds, _ = engine.post("/wake_up")
+                        self.log("wake", target=target, seconds=seconds)
+                    except Exception as error:  # noqa: BLE001
+                        self.log("wake-failed", target=target,
+                                 error=repr(error)[:160])
+                        return False
+                self.sleeping[target] = False
+            self.hold_until[target] = now + self.hold_s
+        return True
+
+    def tick(self):
+        try:
+            metrics = self.engines[self.pressure_from].metrics()
+        except Exception as error:  # noqa: BLE001
+            self.log("metrics-failed", error=repr(error)[:160])
+            return
+        kv_usage = metrics.get("kv_usage", 0.0)
+        for name, engine in self.engines.items():
+            if not engine.sleepable:
+                continue
+            try:
+                own = engine.metrics()
+            except Exception:
+                own = {}
+            with self.lock:
+                now = time.monotonic()
+                sleeping = self.sleeping[name]
+                last_use = self.last_use[name]
+                hold_until = self.hold_until[name]
+            if not should_sleep(now=now, last_use=last_use,
+                                hold_until=hold_until, grace_s=self.grace_s,
+                                hold_s=self.hold_s,
+                                running=int(own.get("running", 0)),
+                                kv_usage=kv_usage,
+                                kv_threshold=self.kv_threshold,
+                                sleeping=sleeping):
+                continue
+            if self.dry_run:
+                self.log("sleep-dry-run", target=name, kv_usage=kv_usage)
+                continue
+            try:
+                seconds, _ = engine.post("/sleep?level=1")
+                self.log("sleep", target=name, seconds=seconds,
+                         kv_usage=kv_usage)
+                with self.lock:
+                    self.sleeping[name] = True
+            except Exception as error:  # noqa: BLE001
+                self.log("sleep-failed", target=name,
+                         error=repr(error)[:160])
+
+
+def make_handler(controller):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def _reply(self, code, payload):
+            body = json.dumps(payload, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/status":
+                with controller.lock:
+                    self._reply(200, dict(
+                        sleepable={name: controller.sleeping[name]
+                                   for name, engine in
+                                   controller.engines.items()
+                                   if engine.sleepable},
+                        last_use=controller.last_use,
+                        hold_until=controller.hold_until))
+            else:
+                self._reply(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/hint":
+                self._reply(404, {"error": "not found"})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                payload = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                payload = {}
+            target = payload.get("target")
+            if not isinstance(target, str):
+                self._reply(400, {"error": "target required"})
+                return
+            ok = controller.hint(target)
+            self._reply(200 if ok else 400, {"target": target, "ok": ok})
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", action="append", required=True,
+                        metavar="NAME=URL")
+    parser.add_argument("--sleepable", action="append", default=[])
+    parser.add_argument("--pressure-from", required=False)
+    parser.add_argument("--listen", default="127.0.0.1:8070")
+    parser.add_argument("--grace-s", type=float, default=30.0)
+    parser.add_argument("--hold-s", type=float, default=60.0)
+    parser.add_argument("--kv-threshold", type=float, default=0.6)
+    parser.add_argument("--tick-s", type=float, default=5.0)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    engines = []
+    by_name = {}
+    for item in args.engine:
+        name, _, base = item.partition("=")
+        if not name or not base:
+            raise SystemExit("engine must be NAME=URL")
+        engine = Engine(name, base, sleepable=name in args.sleepable)
+        engines.append(engine)
+        by_name[name] = engine
+    if not by_name:
+        raise SystemExit("at least one engine is required")
+    pressure_from = args.pressure_from or engines[0].name
+    if pressure_from not in by_name:
+        raise SystemExit("pressure-from names an unknown engine")
+
+    controller = Controller(engines, pressure_from, args.grace_s, args.hold_s,
+                            args.kv_threshold, dry_run=args.dry_run)
+    host, _, port = args.listen.partition(":")
+    server = ThreadingHTTPServer((host or "127.0.0.1", int(port)),
+                                 make_handler(controller))
+
+    def loop():
+        while True:
+            controller.tick()
+            time.sleep(max(0.2, args.tick_s))
+
+    threading.Thread(target=loop, name="controller", daemon=True).start()
+    print(json.dumps(dict(event="listen", address=args.listen,
+                          sleepable=args.sleepable,
+                          pressure_from=pressure_from)), flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
