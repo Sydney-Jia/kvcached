@@ -47,7 +47,12 @@ class Engine:
         self.sleepable = sleepable
 
     def _open(self, path, timeout, method="GET", body=None):
-        data = None if body is None else json.dumps(body).encode()
+        if body is None:
+            data = None
+        elif isinstance(body, (bytes, bytearray)):
+            data = bytes(body)
+        else:
+            data = json.dumps(body).encode()
         request = urllib.request.Request(self.base + path, data=data,
                                          method=method)
         if data is not None:
