@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = Path(__file__).parents[1]
@@ -24,7 +25,8 @@ spec.loader.exec_module(controller)
 def decide(**overrides):
     arguments = dict(now=1000.0, last_use=900.0, hold_until=950.0,
                      grace_s=30.0, hold_s=20.0, running=0,
-                     kv_usage=0.8, kv_threshold=0.6, sleeping=False)
+                     kv_usage=0.8, kv_threshold=0.6, sleeping=False,
+                     capacity_waiting=0)
     arguments.update(overrides)
     return controller.should_sleep(**arguments)
 
@@ -56,6 +58,11 @@ class ShouldSleepTests(unittest.TestCase):
 
     def test_threshold_is_inclusive(self):
         self.assertTrue(decide(kv_usage=0.6, kv_threshold=0.6))
+
+    def test_capacity_waiting_alone_means_memory_is_wanted(self):
+        # Cached prefix blocks report as free in kv_cache_usage_perc; a request
+        # denied by elastic admission is the unambiguous pressure signal.
+        self.assertTrue(decide(kv_usage=0.0, capacity_waiting=2))
 
 
 class ShrinkChannelTests(unittest.TestCase):
@@ -89,6 +96,79 @@ class ShrinkChannelTests(unittest.TestCase):
         self.assertIsNone(channel.wait(4))
 
 
+class StubEngine:
+    def __init__(self, name, metrics):
+        self.name = name
+        self.payload = metrics
+        self.sleepable = True
+        self.posts = []
+        self.pokes = 0
+        self.sleeping = False
+
+    def metrics(self):
+        return dict(self.payload)
+
+    def post(self, path, timeout=300):
+        self.posts.append(path)
+        return 0.1, "{}"
+
+    def is_sleeping(self):
+        return self.sleeping
+
+    def poke(self):
+        self.pokes += 1
+
+
+class FakeShrink:
+    target_bytes = 1024
+
+    def __init__(self):
+        self.generations = []
+        self.cleared = None
+
+    def request(self, generation):
+        self.generations.append(generation)
+
+    def wait(self, generation):
+        return 42
+
+    def clear(self, generation):
+        self.cleared = generation
+
+
+class ControllerPressureTests(unittest.TestCase):
+    def test_last_kv_sample_stands_when_the_engine_goes_idle(self):
+        # vLLM stops exporting kv_cache_usage_perc once a step schedules
+        # nothing, but the cached prefix blocks still hold the pool.
+        llm = StubEngine("llm", {"kv_usage": 0.5, "running": 0.0})
+        vlm = StubEngine("vlm", {"kv_usage": 0.0, "running": 2.0})
+        subject = controller.Controller([llm, vlm], pressure_from="llm",
+                                        grace_s=0.0, hold_s=0.0,
+                                        kv_threshold=0.3)
+        subject.tick()
+        self.assertEqual(vlm.posts, [])
+        vlm.payload["running"] = 0.0
+        llm.payload = {"running": 0.0}
+        subject.tick()
+        self.assertEqual(vlm.posts, ["/sleep?level=1"])
+
+    def test_hint_shrinks_then_wakes_and_nudges_the_pressure_engine(self):
+        llm = StubEngine("llm", {"kv_usage": 0.9})
+        vlm = StubEngine("vlm", {"kv_usage": 0.0})
+        vlm.sleeping = True
+        shrink = FakeShrink()
+        subject = controller.Controller([llm, vlm], pressure_from="llm",
+                                        grace_s=0.0, hold_s=0.0,
+                                        kv_threshold=0.3, shrink=shrink)
+        self.assertTrue(subject.hint("vlm"))
+        deadline = time.time() + 2.0
+        while not llm.pokes and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(llm.pokes, 1)
+        self.assertEqual(vlm.posts, ["/wake_up"])
+        self.assertEqual(shrink.cleared, shrink.generations[0])
+
+
 class EngineHttpTests(unittest.TestCase):
     """The controller must send an empty POST body and parse vLLM metrics."""
 
@@ -113,6 +193,10 @@ class EngineHttpTests(unittest.TestCase):
                     "# HELP vllm:kv_cache_usage_perc usage\n"
                     'vllm:kv_cache_usage_perc{engine="0"} 0.42\n'
                     'vllm:num_requests_running{engine="0"} 3.0\n'
+                    'vllm:num_requests_waiting_by_reason{engine="0",'
+                    'reason="capacity"} 2.0\n'
+                    'vllm:num_requests_waiting_by_reason{engine="0",'
+                    'reason="deferred"} 0.0\n'
                 ).encode()
                 self.send_response(200)
                 self.end_headers()
@@ -135,7 +219,8 @@ class EngineHttpTests(unittest.TestCase):
 
     def test_metrics_are_parsed(self):
         self.assertEqual(self.engine.metrics(),
-                         {"kv_usage": 0.42, "running": 3.0})
+                         {"kv_usage": 0.42, "running": 3.0,
+                          "capacity_waiting": 2.0})
 
 
 if __name__ == "__main__":

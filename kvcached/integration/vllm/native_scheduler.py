@@ -110,22 +110,16 @@ class NativeResidencyScheduler(Scheduler):
                         self._release_cold_prefix()
             elif native_gate.installed():
                 # The controller may ask this engine to release down to a byte
-                # target before waking the sleeping peer: evict every
-                # evictable cold prefix and retire the pages at this step.
+                # target before waking the sleeping peer: evict enough cold
+                # prefixes and retire their pages at this step.
                 shrink = native_gate.shrink_request()
                 peer = shrink is not None or native_gate.peer_release_pending()
-                limit = ((1 << 20) if shrink is not None
+                limit = (self._shrink_blocks(shrink)
+                         if shrink is not None
                          else (self._handoff_evict() if peer else None))
                 if idle:
                     if shrink is not None:
-                        evicted = self._evict_cold_prefixes(limit)
-                        reclaimed = native_gate.reclaim_excluding(evicted)
-                        mapped = native_gate.mapped_bytes()
-                        native_gate.ack_shrink(shrink['generation'], mapped)
-                        print('KVCACHED_NATIVE_SHRINK ' + json.dumps(dict(
-                            role=native_gate.role(), blocks=len(evicted),
-                            reclaimed_bytes=reclaimed, mapped_bytes=mapped,
-                            generation=shrink['generation'])), flush=True)
+                        self._apply_shrink(shrink, limit)
                     else:
                         # Gated elastic mode maps only what a step requires, so
                         # retirement waits for an empty scheduling point where
@@ -139,8 +133,12 @@ class NativeResidencyScheduler(Scheduler):
                             # Cold prefixes still own their pages here.
                             self._release_cold_prefix(limit=limit)
                 elif shrink is not None:
-                    # No empty step: evict now, retire at the next idle point.
-                    self._evict_cold_prefixes(limit)
+                    # A busy engine still has to answer the handoff: the peer
+                    # is about to wake and needs the pages. The scheduler runs
+                    # between steps, so the transition's fence only waits for
+                    # the previous step, and the eviction keeps running work
+                    # intact.
+                    self._apply_shrink(shrink, limit)
                 elif peer or native_gate.pressure(0.9):
                     # Near the wall with no idle point: evicting cold prefixes
                     # is fence-free, and the worker's rejection path reclaims.
@@ -185,6 +183,45 @@ class NativeResidencyScheduler(Scheduler):
             return max(1, int(os.getenv('KVCACHED_NATIVE_HANDOFF_EVICT', '64')))
         except ValueError:
             return 64
+
+    def _apply_shrink(self, shrink, limit):
+        """Evict cold prefixes, retire their pages and answer the controller.
+
+        Called both at an empty step and between busy steps: the peer must get
+        a truthful mapped-bytes answer before the controller wakes it.
+        """
+        evicted = self._evict_cold_prefixes(limit)
+        reclaimed = native_gate.reclaim_excluding(evicted)
+        mapped = native_gate.mapped_bytes()
+        native_gate.ack_shrink(shrink['generation'], mapped)
+        print('KVCACHED_NATIVE_SHRINK ' + json.dumps(dict(
+            role=native_gate.role(), blocks=len(evicted),
+            reclaimed_bytes=reclaimed, mapped_bytes=mapped,
+            generation=shrink['generation'])), flush=True)
+
+    def _shrink_blocks(self, shrink):
+        """Cold blocks to evict so mapped bytes fall to the requested target.
+
+        A request without a target keeps the old "all evictable" behaviour.
+        The per-block estimate divides the currently mapped bytes by the pool's
+        block count; blocks whose pages are not mapped make it a lower bound,
+        so the caller re-reads mapped bytes after the transition and reports
+        the actual result.
+        """
+        try:
+            target = int(shrink.get('bytes') or 0)
+        except (TypeError, ValueError):
+            target = 0
+        mapped = native_gate.mapped_bytes()
+        if target <= 0 or mapped <= target:
+            return (1 << 20)
+        try:
+            pool = self.kv_cache_manager.coordinator.block_pool
+            total = max(1, int(getattr(pool, 'num_gpu_blocks', 0) or 0))
+        except Exception:  # noqa: BLE001
+            return (1 << 20)
+        per_block = max(1, mapped // total)
+        return max(1, (mapped - target) // per_block + 1)
 
     def _evict_cold_prefixes(self, limit=None):
         """Evict idle prefix blocks; return the block ids that left the pool.

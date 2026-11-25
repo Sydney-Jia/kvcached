@@ -172,6 +172,15 @@ def shrink_request(ttl_s=None):
             return None
         if (time.time() - float(payload.get('ts', 0))) > ttl_s:
             return None
+        # The controller clears the request after the wake; until then an
+        # answered generation must not be re-applied on every later step.
+        try:
+            with open(_shrink_path() + '.ack', encoding='utf-8') as handle:
+                ack = json.load(handle)
+            if int(ack.get('generation', -1)) == int(payload.get('generation')):
+                return None
+        except Exception:
+            pass
         return payload
     except Exception:
         return None

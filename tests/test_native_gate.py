@@ -185,6 +185,10 @@ class HandoffTests(unittest.TestCase):
         gate.ack_shrink(11, 512)
         self.assertEqual(gate.shrink_ack(11), 512)
         self.assertIsNone(gate.shrink_ack(12))
+        # An answered generation is not applied again on later steps.
+        self.assertIsNone(gate.shrink_request())
+        self.assertTrue(gate.request_shrink("llm", 1024, 12))
+        self.assertEqual(gate.shrink_request()["generation"], 12)
 
     def test_reclaim_excluding_drops_the_evicted_blocks(self):
         class Layout:

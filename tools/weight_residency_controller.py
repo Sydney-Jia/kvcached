@@ -71,7 +71,8 @@ class ShrinkChannel:
 
 
 def should_sleep(*, now, last_use, hold_until, grace_s, hold_s,
-                 running, kv_usage, kv_threshold, sleeping):
+                 running, kv_usage, kv_threshold, sleeping,
+                 capacity_waiting=0):
     """Whether a sleepable engine may release its weights now."""
     if sleeping:
         return False
@@ -81,7 +82,12 @@ def should_sleep(*, now, last_use, hold_until, grace_s, hold_s,
         return False
     if now < hold_until or now < last_use + hold_s:
         return False
-    return kv_usage >= kv_threshold
+    # Cached blocks count as free in vLLM's kv_cache_usage_perc, so a pool
+    # held by prefix cache reports near zero while idle. Requests waiting on
+    # kvcached capacity are the direct signal that the peer's memory is
+    # wanted; keep the usage threshold for the cases where admission has not
+    # started denying yet.
+    return capacity_waiting > 0 or kv_usage >= kv_threshold
 
 
 class Engine:
@@ -89,6 +95,7 @@ class Engine:
         self.name = name
         self.base = base.rstrip("/")
         self.sleepable = sleepable
+        self._model = None
 
     def _open(self, path, timeout, method="GET", body=None):
         if body is None:
@@ -121,11 +128,35 @@ class Engine:
                 values["kv_usage"] = float(raw)
             elif name.startswith("vllm:num_requests_running"):
                 values["running"] = float(raw)
+            elif (name.startswith("vllm:num_requests_waiting_by_reason")
+                  and "capacity" in name):
+                values["capacity_waiting"] = float(raw)
         return values
 
     def is_sleeping(self):
         with self._open("/is_sleeping", 10) as response:
             return bool(json.loads(response.read()).get("is_sleeping"))
+
+    def model_name(self):
+        if self._model is None:
+            with self._open("/v1/models", 10) as response:
+                payload = json.loads(response.read().decode())
+            self._model = payload["data"][0]["id"]
+        return self._model
+
+    def poke(self, timeout=120):
+        """Run one trivial request so an idle engine takes a scheduling step.
+
+        vLLM's core loop blocks on its input queue when it has no work, so a
+        shrink request left in the handoff file is only read when the next
+        step is scheduled. Sending a one-token request is the cheapest way to
+        make the engine walk its idle branch and answer the handoff.
+        """
+        body = {"model": self.model_name(), "max_tokens": 1, "temperature": 0,
+                "messages": [{"role": "user", "content": "handoff"}]}
+        with self._open("/v1/chat/completions", timeout, method="POST",
+                        body=body) as response:
+            response.read()
 
 
 class Controller:
@@ -142,10 +173,22 @@ class Controller:
         self.last_use = {name: time.monotonic() for name in self.engines}
         self.hold_until = {name: 0.0 for name in self.engines}
         self.sleeping = {name: False for name in self.engines}
+        # vLLM only exports kv_cache_usage_perc on steps that schedule work, so
+        # an idle engine has no sample. Cached prefix blocks still occupy the
+        # pool meanwhile, so keep the last observation rather than read zero
+        # and wake a peer into memory the pressure engine still holds.
+        self.kv_usage = 0.0
 
     def log(self, event, **fields):
         print(json.dumps(dict(ts=round(time.time(), 3), event=event,
                               **fields), ensure_ascii=False), flush=True)
+
+    def _nudge(self, engine):
+        try:
+            engine.poke()
+        except Exception as error:  # noqa: BLE001
+            self.log("nudge-failed", engine=engine.name,
+                     error=repr(error)[:160])
 
     def hint(self, target):
         engine = self.engines.get(target)
@@ -170,6 +213,14 @@ class Controller:
                     generation = int(time.time() * 1000)
                     try:
                         self.shrink.request(generation)
+                        pressure = self.engines.get(self.pressure_from)
+                        if pressure is not None:
+                            # An idle vLLM blocks on its input queue, so the
+                            # request file would sit unread until the next
+                            # step; nudge it off the hot path.
+                            threading.Thread(
+                                target=self._nudge, args=(pressure,),
+                                name="handoff-nudge", daemon=True).start()
                         mapped = self.shrink.wait(generation)
                     except Exception as error:  # noqa: BLE001
                         mapped = None
@@ -199,7 +250,10 @@ class Controller:
         except Exception as error:  # noqa: BLE001
             self.log("metrics-failed", error=repr(error)[:160])
             return
-        kv_usage = metrics.get("kv_usage", 0.0)
+        if "kv_usage" in metrics:
+            self.kv_usage = metrics["kv_usage"]
+        kv_usage = self.kv_usage
+        capacity_waiting = metrics.get("capacity_waiting", 0.0)
         for name, engine in self.engines.items():
             if not engine.sleepable:
                 continue
@@ -218,15 +272,18 @@ class Controller:
                                 running=int(own.get("running", 0)),
                                 kv_usage=kv_usage,
                                 kv_threshold=self.kv_threshold,
-                                sleeping=sleeping):
+                                sleeping=sleeping,
+                                capacity_waiting=capacity_waiting):
                 continue
             if self.dry_run:
-                self.log("sleep-dry-run", target=name, kv_usage=kv_usage)
+                self.log("sleep-dry-run", target=name, kv_usage=kv_usage,
+                         capacity_waiting=capacity_waiting)
                 continue
             try:
                 seconds, _ = engine.post("/sleep?level=1")
                 self.log("sleep", target=name, seconds=seconds,
-                         kv_usage=kv_usage)
+                         kv_usage=kv_usage,
+                         capacity_waiting=capacity_waiting)
                 with self.lock:
                     self.sleeping[name] = True
             except Exception as error:  # noqa: BLE001
