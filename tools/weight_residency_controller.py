@@ -288,7 +288,10 @@ class Controller:
                 if generation is not None:
                     self.shrink.clear(generation)
                 self.sleeping[target] = False
-            self.hold_until[target] = now + self.hold_s
+            # Hold from the moment the engine is actually awake: a slow shrink
+            # or restore must not eat the window that protects the request the
+            # hint was sent for (media encoding can take seconds to arrive).
+            self.hold_until[target] = time.monotonic() + self.hold_s
         return True
 
     def tick(self):

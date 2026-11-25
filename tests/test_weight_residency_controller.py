@@ -119,12 +119,15 @@ class StubEngine:
         self.posts = []
         self.pokes = 0
         self.sleeping = False
+        self.post_delay = 0.0
 
     def metrics(self):
         return dict(self.payload)
 
     def post(self, path, timeout=300):
         self.posts.append(path)
+        if self.post_delay:
+            time.sleep(self.post_delay)
         return 0.1, "{}"
 
     def is_sleeping(self):
@@ -194,12 +197,14 @@ class ControllerPressureTests(unittest.TestCase):
         llm = StubEngine("llm", {"kv_usage": 0.9})
         vlm = StubEngine("vlm", {"kv_usage": 0.0})
         vlm.sleeping = True
+        vlm.post_delay = 0.05
         shrink = FakeShrink()
         wake = FakeWake()
         subject = controller.Controller([llm, vlm], pressure_from="llm",
-                                        grace_s=0.0, hold_s=0.0,
+                                        grace_s=0.0, hold_s=0.2,
                                         kv_threshold=0.3, shrink=shrink,
                                         wake=wake)
+        before = time.monotonic()
         self.assertTrue(subject.hint("vlm"))
         deadline = time.time() + 2.0
         while not llm.pokes and time.time() < deadline:
@@ -208,6 +213,9 @@ class ControllerPressureTests(unittest.TestCase):
         self.assertEqual(vlm.posts, ["/wake_up"])
         self.assertEqual(shrink.cleared, shrink.generations[0])
         self.assertEqual((wake.begins, wake.ends), (1, 1))
+        # The hold starts when the engine is awake, not when the hint arrived.
+        self.assertGreaterEqual(subject.hold_until["vlm"] - before,
+                                0.05 + 0.2 - 0.01)
 
 
 class EngineHttpTests(unittest.TestCase):
