@@ -190,6 +190,17 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(gate.request_shrink("llm", 1024, 12))
         self.assertEqual(gate.shrink_request()["generation"], 12)
 
+    def test_wake_window_marks_growth_pause_and_expires(self):
+        self.install("engine-a")
+        self.assertFalse(gate.wake_in_progress())
+        self.assertTrue(gate.begin_wake_window(ttl_s=30))
+        self.assertTrue(gate.wake_in_progress())
+        self.assertTrue(gate.end_wake_window())
+        self.assertFalse(gate.wake_in_progress())
+        self.assertTrue(gate.begin_wake_window(ttl_s=0.01))
+        time.sleep(0.02)
+        self.assertFalse(gate.wake_in_progress())
+
     def test_reclaim_excluding_drops_the_evicted_blocks(self):
         class Layout:
             groups = [0]

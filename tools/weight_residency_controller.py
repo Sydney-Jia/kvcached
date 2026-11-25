@@ -70,13 +70,46 @@ class ShrinkChannel:
             pass
 
 
+class WakeWindow:
+    """Tell the pressure engine to stop growing while the peer wakes.
+
+    The shrink ACK commits the pressure engine to its reported mapped bytes;
+    any growth between that answer and the end of the restore would take back
+    the room the sleeping engine needs for its weights. The file carries a
+    TTL so a crashed controller cannot freeze the engine forever.
+    """
+
+    def __init__(self, directory, device_key, ttl_s=60.0):
+        digest = hashlib.sha1(device_key.encode()).hexdigest()[:12]
+        self.path = os.path.join(directory,
+                                 "kvcached-native-wake-%s.json" % digest)
+        self.ttl_s = float(ttl_s)
+
+    def begin(self):
+        payload = dict(ts=time.time(), ttl_s=self.ttl_s)
+        temporary = self.path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(temporary, self.path)
+
+    def end(self):
+        try:
+            os.unlink(self.path)
+        except Exception:
+            pass
+
+
 def should_sleep(*, now, last_use, hold_until, grace_s, hold_s,
                  running, kv_usage, kv_threshold, sleeping,
-                 capacity_waiting=0):
+                 capacity_waiting=0, waiting=0):
     """Whether a sleepable engine may release its weights now."""
     if sleeping:
         return False
     if running > 0:
+        return False
+    # A queued request is work the engine has already accepted; sleeping now
+    # would strand it until the next hint.
+    if waiting > 0:
         return False
     if now < last_use + grace_s:
         return False
@@ -131,6 +164,8 @@ class Engine:
             elif (name.startswith("vllm:num_requests_waiting_by_reason")
                   and "capacity" in name):
                 values["capacity_waiting"] = float(raw)
+            elif name.startswith("vllm:num_requests_waiting{"):
+                values["waiting"] = float(raw)
         return values
 
     def is_sleeping(self):
@@ -161,7 +196,7 @@ class Engine:
 
 class Controller:
     def __init__(self, engines, pressure_from, grace_s, hold_s, kv_threshold,
-                 dry_run=False, shrink=None):
+                 dry_run=False, shrink=None, wake=None):
         self.engines = {engine.name: engine for engine in engines}
         self.pressure_from = pressure_from
         self.grace_s = grace_s
@@ -169,6 +204,7 @@ class Controller:
         self.kv_threshold = kv_threshold
         self.dry_run = dry_run
         self.shrink = shrink
+        self.wake = wake
         self.lock = threading.Lock()
         self.last_use = {name: time.monotonic() for name in self.engines}
         self.hold_until = {name: 0.0 for name in self.engines}
@@ -231,6 +267,14 @@ class Controller:
                 if self.dry_run:
                     self.log("wake-dry-run", target=target)
                 else:
+                    # The ACK promised the peer room; keep the pressure engine
+                    # from growing into it while the weights are restored.
+                    if self.wake is not None:
+                        try:
+                            self.wake.begin()
+                        except Exception as error:  # noqa: BLE001
+                            self.log("wake-window-failed",
+                                     error=repr(error)[:160])
                     try:
                         seconds, _ = engine.post("/wake_up")
                         self.log("wake", target=target, seconds=seconds)
@@ -238,6 +282,9 @@ class Controller:
                         self.log("wake-failed", target=target,
                                  error=repr(error)[:160])
                         return False
+                    finally:
+                        if self.wake is not None:
+                            self.wake.end()
                 if generation is not None:
                     self.shrink.clear(generation)
                 self.sleeping[target] = False
@@ -266,14 +313,34 @@ class Controller:
                 sleeping = self.sleeping[name]
                 last_use = self.last_use[name]
                 hold_until = self.hold_until[name]
+            if not sleeping:
+                # Another client may have slept it, or a previous wake failed;
+                # the engine is the authority on its own state.
+                try:
+                    sleeping = engine.is_sleeping()
+                except Exception:  # noqa: BLE001
+                    sleeping = False
+                if sleeping:
+                    with self.lock:
+                        self.sleeping[name] = True
+            running = int(own.get("running", 0))
+            waiting = int(own.get("waiting", 0))
+            if sleeping and (running > 0 or waiting > 0):
+                # Work reached the engine without (or racing) a hint: waking
+                # is the only way it can finish, so undo the sleep.
+                self.log("wake-queued", target=name, running=running,
+                         waiting=waiting)
+                self.hint(name)
+                continue
             if not should_sleep(now=now, last_use=last_use,
                                 hold_until=hold_until, grace_s=self.grace_s,
                                 hold_s=self.hold_s,
-                                running=int(own.get("running", 0)),
+                                running=running,
                                 kv_usage=kv_usage,
                                 kv_threshold=self.kv_threshold,
                                 sleeping=sleeping,
-                                capacity_waiting=capacity_waiting):
+                                capacity_waiting=capacity_waiting,
+                                waiting=waiting):
                 continue
             if self.dry_run:
                 self.log("sleep-dry-run", target=name, kv_usage=kv_usage,
@@ -356,6 +423,8 @@ def main():
     parser.add_argument("--shrink-target-bytes", type=int,
                         default=12 * 1024**3)
     parser.add_argument("--shrink-timeout-s", type=float, default=5.0)
+    parser.add_argument("--wake-window-s", type=float, default=60.0,
+                        help="how long growth pauses while the peer wakes")
     args = parser.parse_args()
 
     engines = []
@@ -374,15 +443,18 @@ def main():
         raise SystemExit("pressure-from names an unknown engine")
 
     shrink = None
+    wake = None
     if args.shrink_role and args.device_key:
         shrink = ShrinkChannel(args.handoff_dir, args.device_key,
                                args.shrink_role, args.shrink_target_bytes,
                                args.shrink_timeout_s)
+        wake = WakeWindow(args.handoff_dir, args.device_key,
+                          args.wake_window_s)
     elif args.shrink_role and not args.device_key:
         raise SystemExit("shrink-role requires --device-key")
     controller = Controller(engines, pressure_from, args.grace_s, args.hold_s,
                             args.kv_threshold, dry_run=args.dry_run,
-                            shrink=shrink)
+                            shrink=shrink, wake=wake)
     host, _, port = args.listen.partition(":")
     server = ThreadingHTTPServer((host or "127.0.0.1", int(port)),
                                  make_handler(controller))

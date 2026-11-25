@@ -442,6 +442,11 @@ class NativeElasticWorker(NPUWorker):
             deadline = time.monotonic() + max(0.0, wait_s)
             reclaimed = False
             while True:
+                # The peer is restoring its weights on this device. The shrink
+                # ACK promised it the room; growing now would take it back.
+                while (native_gate.wake_in_progress()
+                       and time.monotonic() < deadline):
+                    time.sleep(0.02)
                 try:
                     grown = self.native_arena.ensure(required)
                     if reclaimed:

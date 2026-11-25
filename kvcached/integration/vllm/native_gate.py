@@ -212,6 +212,48 @@ def shrink_ack(generation, ttl_s=None):
         return None
 
 
+def wake_path():
+    digest = hashlib.sha1(_device_key().encode()).hexdigest()[:12]
+    directory = os.getenv('KVCACHED_NATIVE_HANDOFF_DIR', '/dev/shm')
+    return os.path.join(directory, 'kvcached-native-wake-%s.json' % digest)
+
+
+def begin_wake_window(ttl_s=None):
+    """Mark that the sleeping peer is being woken on this device.
+
+    The shrinking engine committed its mapped bytes in the ACK; any growth
+    between that answer and the end of the wake eats the room the peer's
+    restore needs, so growth waits the window out.
+    """
+    try:
+        if ttl_s is None:
+            ttl_s = float(os.getenv('KVCACHED_NATIVE_WAKE_WINDOW_S', '60'))
+        _write_json(wake_path(), dict(ts=time.time(), ttl_s=float(ttl_s)))
+        return True
+    except Exception:
+        return False
+
+
+def end_wake_window():
+    try:
+        os.unlink(wake_path())
+        return True
+    except Exception:
+        return False
+
+
+def wake_in_progress():
+    """Whether a peer wake window is open and has not expired."""
+    try:
+        with open(wake_path(), encoding='utf-8') as handle:
+            payload = json.load(handle)
+        ttl = float(payload.get('ttl_s') or os.getenv(
+            'KVCACHED_NATIVE_WAKE_WINDOW_S', '60'))
+        return (time.time() - float(payload.get('ts', 0))) <= ttl
+    except Exception:
+        return False
+
+
 def mapped_bytes():
     try:
         return int(_arena.residency.status()['mapped_bytes'])

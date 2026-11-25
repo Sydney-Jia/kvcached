@@ -26,7 +26,7 @@ def decide(**overrides):
     arguments = dict(now=1000.0, last_use=900.0, hold_until=950.0,
                      grace_s=30.0, hold_s=20.0, running=0,
                      kv_usage=0.8, kv_threshold=0.6, sleeping=False,
-                     capacity_waiting=0)
+                     capacity_waiting=0, waiting=0)
     arguments.update(overrides)
     return controller.should_sleep(**arguments)
 
@@ -64,6 +64,11 @@ class ShouldSleepTests(unittest.TestCase):
         # denied by elastic admission is the unambiguous pressure signal.
         self.assertTrue(decide(kv_usage=0.0, capacity_waiting=2))
 
+    def test_queued_request_blocks_sleep(self):
+        # A queued request is work the engine already accepted; sleeping would
+        # strand it until the next hint.
+        self.assertFalse(decide(waiting=1))
+
 
 class ShrinkChannelTests(unittest.TestCase):
     def setUp(self):
@@ -95,6 +100,16 @@ class ShrinkChannelTests(unittest.TestCase):
         self.acknowledge(channel, 3, 256)
         self.assertIsNone(channel.wait(4))
 
+    def test_wake_window_file_lifecycle(self):
+        window = controller.WakeWindow(self.directory, "dev-test", 30)
+        window.begin()
+        self.assertTrue(os.path.exists(window.path))
+        with open(window.path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["ttl_s"], 30)
+        window.end()
+        self.assertFalse(os.path.exists(window.path))
+        window.end()  # idempotent when already gone
+
 
 class StubEngine:
     def __init__(self, name, metrics):
@@ -117,6 +132,18 @@ class StubEngine:
 
     def poke(self):
         self.pokes += 1
+
+
+class FakeWake:
+    def __init__(self):
+        self.begins = 0
+        self.ends = 0
+
+    def begin(self):
+        self.begins += 1
+
+    def end(self):
+        self.ends += 1
 
 
 class FakeShrink:
@@ -152,14 +179,27 @@ class ControllerPressureTests(unittest.TestCase):
         subject.tick()
         self.assertEqual(vlm.posts, ["/sleep?level=1"])
 
+    def test_queued_work_wakes_a_sleeping_engine_without_a_hint(self):
+        llm = StubEngine("llm", {"kv_usage": 0.5})
+        vlm = StubEngine("vlm", {"running": 0.0, "waiting": 1.0})
+        vlm.sleeping = True
+        subject = controller.Controller([llm, vlm], pressure_from="llm",
+                                        grace_s=0.0, hold_s=0.0,
+                                        kv_threshold=0.3)
+        subject.tick()
+        self.assertEqual(vlm.posts, ["/wake_up"])
+        self.assertFalse(subject.sleeping["vlm"])
+
     def test_hint_shrinks_then_wakes_and_nudges_the_pressure_engine(self):
         llm = StubEngine("llm", {"kv_usage": 0.9})
         vlm = StubEngine("vlm", {"kv_usage": 0.0})
         vlm.sleeping = True
         shrink = FakeShrink()
+        wake = FakeWake()
         subject = controller.Controller([llm, vlm], pressure_from="llm",
                                         grace_s=0.0, hold_s=0.0,
-                                        kv_threshold=0.3, shrink=shrink)
+                                        kv_threshold=0.3, shrink=shrink,
+                                        wake=wake)
         self.assertTrue(subject.hint("vlm"))
         deadline = time.time() + 2.0
         while not llm.pokes and time.time() < deadline:
@@ -167,6 +207,7 @@ class ControllerPressureTests(unittest.TestCase):
         self.assertEqual(llm.pokes, 1)
         self.assertEqual(vlm.posts, ["/wake_up"])
         self.assertEqual(shrink.cleared, shrink.generations[0])
+        self.assertEqual((wake.begins, wake.ends), (1, 1))
 
 
 class EngineHttpTests(unittest.TestCase):
