@@ -309,6 +309,48 @@ engine's KV usage is high. It was validated end to end (sleep 1.58 s → hint �
 wake 1.02 s → request 200 → idle → sleep 0.83 s); it is **not** part of the
 measured 36-trace totals above.
 
+Serving the sleeping engine needs `--enable-sleep-mode` on that engine as well
+as `KVCACHED_NATIVE_ALLOW_SLEEP=1`. Without it, vllm-ascend appends
+`expandable_segments:True` to `PYTORCH_NPU_ALLOC_CONF`, and `/sleep?level=1`
+fails with `AssertionError: Expandable segments are not compatible with memory
+pool` (HTTP 500). With the flag, the platform's `_disable_expandable_segments`
+path runs and sleep/wake work under the native worker.
+
+### Overcommit handoff: shrink before wake (2026-11-25)
+
+Card 6, two engines of the same 27B model, LLM pool 32 GiB virtual / 471 375
+tokens, VLM pool 1.9 GiB with sleep mode. With the VLM resident the shared
+budget for both KV arenas is about 20.2 GB; with it asleep the LLM can map its
+whole pool. The controller runs with `--pressure-from llm --sleepable vlm
+--shrink-role llm --shrink-target-bytes 12 GiB`.
+
+Pressure signal: `vllm:kv_cache_usage_perc` counts cached prefix blocks as
+free, so a pool held by prefix cache reports ~0.03 while idle. The unambiguous
+signal is `vllm:num_requests_waiting_by_reason{reason="capacity"}`; the
+controller sleeps the sleepable engine when that is non-zero, and keeps the
+last usage sample for the windows where vLLM exports none.
+
+A truly idle vLLM blocks on its input queue, so a handoff file is read only
+when the next step runs. The controller therefore nudges the pressure engine
+with one token after writing the shrink request, and the scheduler also
+answers shrink requests on busy steps (it runs between steps, so the
+transition's fence only waits for the previous one). An answered generation is
+not re-applied until the controller clears the file.
+
+Measured run, in order:
+
+| Stage | Observation |
+|---|---|
+| Wave 1, VLM resident | 12 × 16 876-token requests, 27.3 s; capacity waiting reaches 10 |
+| Controller sleep | `sleep` 0.685 s at `capacity_waiting=10`, `kv_usage=0.034` |
+| Wave 2, VLM asleep | 8 × 16 875-token requests, 18.16 s; LLM mapped 17.05 GB |
+| Hint → shrink | 318 cold blocks evicted, 18.96 GB reclaimed, ACK mapped 9.19 GB (target 12 GB) |
+| Wake | `/wake_up` 0.82 s, VLM chat 200 |
+
+The failure this prevents was reproduced first: waking the VLM while the LLM
+still held ~28 GB killed its EngineCore (`EngineDeadError`, device allocation
+failure). The shrink ACK is therefore load-bearing, not advisory.
+
 ### Device OOM classification
 
 Ascend status 207001 (`ACL_ERROR_RT_MEMORY_ALLOCATION`) is now normalised to
@@ -324,7 +366,9 @@ engine.
   points and in the synchronous pressure transition.
 - A capacity rejection waits up to `KVCACHED_NATIVE_ENSURE_WAIT_S`; running the
   VLM under capacity admission instead produced repeated client timeouts
-  (`vlm HTTP 0`), so both engines use the gate.
+  (`vlm HTTP 0`), so both engines use the gate. When that window expires with
+  no release from the peer or the controller, the EngineCore still dies: the
+  capacity-waiting rule is what keeps the window from being reached.
 - `task_159` returns five to six VLM HTTP 400s
   (`Number of samples, ... must be non-negative`); this predates the branch
   and is also present in the capacity baseline.
