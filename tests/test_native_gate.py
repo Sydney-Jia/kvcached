@@ -153,6 +153,7 @@ class HandoffTests(unittest.TestCase):
         gate.clear()
         os.environ.pop("KVCACHED_NATIVE_HANDOFF_DIR", None)
         os.environ.pop("KVCACHED_NATIVE_HANDOFF_TTL_S", None)
+        os.environ.pop("KVCACHED_NATIVE_ROLE", None)
         shutil.rmtree(self.directory, ignore_errors=True)
 
     def install(self, name):
@@ -169,6 +170,39 @@ class HandoffTests(unittest.TestCase):
         gate.clear_peer_release()
         self.install("engine-b")
         self.assertFalse(gate.peer_release_pending())
+
+    def test_shrink_request_targets_a_role_and_reports_an_ack(self):
+        os.environ["KVCACHED_NATIVE_ROLE"] = "llm"
+        self.install("llm")
+        self.assertTrue(gate.request_shrink("llm", 1024, 11))
+        payload = gate.shrink_request()
+        self.assertEqual(payload["generation"], 11)
+        os.environ["KVCACHED_NATIVE_ROLE"] = "vlm"
+        self.install("vlm")
+        self.assertIsNone(gate.shrink_request())
+        os.environ["KVCACHED_NATIVE_ROLE"] = "llm"
+        self.install("llm")
+        gate.ack_shrink(11, 512)
+        self.assertEqual(gate.shrink_ack(11), 512)
+        self.assertIsNone(gate.shrink_ack(12))
+
+    def test_reclaim_excluding_drops_the_evicted_blocks(self):
+        class Layout:
+            groups = [0]
+
+            def pages_for(self, pairs):
+                return {"0": {0}}
+
+        class Owners:
+            layout = Layout()
+
+            def required_pages(self):
+                return {"0": frozenset({0, 1})}
+
+        arena = FakeArena()
+        gate.install(arena, Owners())
+        self.assertEqual(gate.reclaim_excluding([3]), 48)
+        self.assertEqual(arena.transitions[-1], {"0": {1}})
 
     def test_expired_request_is_ignored(self):
         self.install("engine-a")

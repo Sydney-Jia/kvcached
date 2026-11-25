@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native vLLM scheduler with an explicit, versioned residency side channel."""
 
+import json
 import os
 import time
 
@@ -108,21 +109,38 @@ class NativeResidencyScheduler(Scheduler):
                     if self._gate_pressure:
                         self._release_cold_prefix()
             elif native_gate.installed():
-                # Another engine on this device ran out of pages and asked for
-                # a release; evict harder than the local pressure path would.
-                peer = native_gate.peer_release_pending()
-                limit = self._handoff_evict() if peer else None
+                # The controller may ask this engine to release down to a byte
+                # target before waking the sleeping peer: evict every
+                # evictable cold prefix and retire the pages at this step.
+                shrink = native_gate.shrink_request()
+                peer = shrink is not None or native_gate.peer_release_pending()
+                limit = ((1 << 20) if shrink is not None
+                         else (self._handoff_evict() if peer else None))
                 if idle:
-                    # Gated elastic mode maps only what a step requires, so
-                    # retirement waits for an empty scheduling point where its
-                    # fence costs nothing. Never evict on the assumption of
-                    # pressure: retiring unowned pages may be enough, and each
-                    # cold prefix eviction costs a recompute later.
-                    if native_gate.pressure() or peer:
-                        native_gate.reclaim_idle()
-                    if native_gate.pressure() or peer:
-                        # Cold prefixes still own their pages at this point.
-                        self._release_cold_prefix(limit=limit)
+                    if shrink is not None:
+                        evicted = self._evict_cold_prefixes(limit)
+                        reclaimed = native_gate.reclaim_excluding(evicted)
+                        mapped = native_gate.mapped_bytes()
+                        native_gate.ack_shrink(shrink['generation'], mapped)
+                        print('KVCACHED_NATIVE_SHRINK ' + json.dumps(dict(
+                            role=native_gate.role(), blocks=len(evicted),
+                            reclaimed_bytes=reclaimed, mapped_bytes=mapped,
+                            generation=shrink['generation'])), flush=True)
+                    else:
+                        # Gated elastic mode maps only what a step requires, so
+                        # retirement waits for an empty scheduling point where
+                        # its fence costs nothing. Never evict on the
+                        # assumption of pressure: retiring unowned pages may be
+                        # enough, and each cold prefix eviction costs a
+                        # recompute later.
+                        if native_gate.pressure() or peer:
+                            native_gate.reclaim_idle()
+                        if native_gate.pressure() or peer:
+                            # Cold prefixes still own their pages here.
+                            self._release_cold_prefix(limit=limit)
+                elif shrink is not None:
+                    # No empty step: evict now, retire at the next idle point.
+                    self._evict_cold_prefixes(limit)
                 elif peer or native_gate.pressure(0.9):
                     # Near the wall with no idle point: evicting cold prefixes
                     # is fence-free, and the worker's rejection path reclaims.
@@ -168,8 +186,8 @@ class NativeResidencyScheduler(Scheduler):
         except ValueError:
             return 64
 
-    def _release_cold_prefix(self, limit=None):
-        """Evict idle prefix blocks while the ledger is tight.
+    def _evict_cold_prefixes(self, limit=None):
+        """Evict idle prefix blocks; return the block ids that left the pool.
 
         Only called at an empty scheduling point; the pages become unowned, so
         the idle retirement that follows can release them. Never touches active
@@ -179,9 +197,9 @@ class NativeResidencyScheduler(Scheduler):
             try:
                 limit = int(os.getenv('KVCACHED_NATIVE_IDLE_PREFIX_EVICT', '8'))
             except ValueError:
-                return 0
+                return []
         if limit <= 0:
-            return 0
+            return []
         pool = self.kv_cache_manager.coordinator.block_pool
         aliases = pool.cached_block_hashes_by_block
         queue = pool.free_block_queue
@@ -217,11 +235,14 @@ class NativeResidencyScheduler(Scheduler):
             selected = set(native_value.select_evictions(
                 candidates, limit, native_value.floor_blocks(), len(aliases)))
         if not selected:
-            return 0
+            return []
         pool.evict_blocks(selected)
         if tracker is not None:
             tracker.forget(selected)
-        return len(selected)
+        return list(selected)
+
+    def _release_cold_prefix(self, limit=None):
+        return len(self._evict_cold_prefixes(limit))
 
     def update_from_output(self, *args, **kwargs):
         result = super().update_from_output(*args, **kwargs)

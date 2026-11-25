@@ -129,6 +129,108 @@ def clear_peer_release():
         pass
 
 
+def role():
+    return os.getenv('KVCACHED_NATIVE_ROLE', '')
+
+
+def _shrink_path():
+    digest = hashlib.sha1(_device_key().encode()).hexdigest()[:12]
+    directory = os.getenv('KVCACHED_NATIVE_HANDOFF_DIR', '/dev/shm')
+    return os.path.join(directory, 'kvcached-native-shrink-%s.json' % digest)
+
+
+def shrink_path():
+    return _shrink_path()
+
+
+def _write_json(path, payload):
+    temporary = path + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle)
+    os.replace(temporary, path)
+
+
+def request_shrink(target_role, target_bytes, generation):
+    """Ask the engine with ``target_role`` to release down to a byte target."""
+    try:
+        _write_json(_shrink_path(), dict(
+            ts=time.time(), target=str(target_role), bytes=int(target_bytes),
+            generation=int(generation)))
+        return True
+    except Exception:
+        return False
+
+
+def shrink_request(ttl_s=None):
+    """The outstanding shrink request addressed to this engine, if fresh."""
+    try:
+        if ttl_s is None:
+            ttl_s = float(os.getenv('KVCACHED_NATIVE_HANDOFF_TTL_S', '30'))
+        with open(_shrink_path(), encoding='utf-8') as handle:
+            payload = json.load(handle)
+        if payload.get('target') != role():
+            return None
+        if (time.time() - float(payload.get('ts', 0))) > ttl_s:
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def ack_shrink(generation, mapped_bytes):
+    try:
+        _write_json(_shrink_path() + '.ack', dict(
+            ts=time.time(), role=role(), generation=int(generation),
+            mapped_bytes=int(mapped_bytes)))
+        return True
+    except Exception:
+        return False
+
+
+def shrink_ack(generation, ttl_s=None):
+    """Mapped bytes reported by the shrinking engine for this generation."""
+    try:
+        if ttl_s is None:
+            ttl_s = float(os.getenv('KVCACHED_NATIVE_HANDOFF_TTL_S', '30'))
+        with open(_shrink_path() + '.ack', encoding='utf-8') as handle:
+            payload = json.load(handle)
+        if int(payload.get('generation', -1)) != int(generation):
+            return None
+        if (time.time() - float(payload.get('ts', 0))) > ttl_s:
+            return None
+        return int(payload.get('mapped_bytes', 0))
+    except Exception:
+        return None
+
+
+def mapped_bytes():
+    try:
+        return int(_arena.residency.status()['mapped_bytes'])
+    except Exception:
+        return 0
+
+
+def reclaim_excluding(block_ids):
+    """Retire pages of the given blocks now, at an empty scheduling point.
+
+    The scheduler evicted the blocks; their pages are still owners until the
+    next snapshot, so subtract them explicitly and run one transition.
+    """
+    if _arena is None or _owners is None or not block_ids:
+        return 0
+    try:
+        layout = _owners.layout
+        pairs = [(group, block) for group in layout.groups for block in block_ids]
+        dropped = layout.pages_for(pairs)
+        required = _owners.required_pages()
+        adjusted = {key: set(required[key]) - set(dropped.get(key, ()))
+                    for key in required}
+        return int(_arena.transition(adjusted)['reclaimed_bytes'])
+    except Exception as error:
+        print('KVCACHED_NATIVE_SHRINK_FAILED ' + repr(error)[:160], flush=True)
+        return 0
+
+
 def reclaim_idle():
     """Fence and retire unowned pages at an idle scheduling point.
 

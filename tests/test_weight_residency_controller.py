@@ -3,8 +3,12 @@
 
 import importlib.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import threading
 import unittest
 
@@ -52,6 +56,37 @@ class ShouldSleepTests(unittest.TestCase):
 
     def test_threshold_is_inclusive(self):
         self.assertTrue(decide(kv_usage=0.6, kv_threshold=0.6))
+
+
+class ShrinkChannelTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def acknowledge(self, channel, generation, mapped):
+        with open(channel.path + ".ack", "w", encoding="utf-8") as handle:
+            json.dump({"generation": generation, "mapped_bytes": mapped}, handle)
+
+    def test_request_wait_and_clear(self):
+        channel = controller.ShrinkChannel(self.directory, "dev-test", "llm",
+                                           1024, 1.0)
+        channel.request(7)
+        with open(channel.path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        self.assertEqual(payload["target"], "llm")
+        self.assertEqual(payload["generation"], 7)
+        self.acknowledge(channel, 7, 512)
+        self.assertEqual(channel.wait(7), 512)
+        channel.clear(7)
+        self.assertFalse(os.path.exists(channel.path))
+
+    def test_stale_generation_times_out(self):
+        channel = controller.ShrinkChannel(self.directory, "dev-test", "llm",
+                                           1024, 0.05)
+        self.acknowledge(channel, 3, 256)
+        self.assertIsNone(channel.wait(4))
 
 
 class EngineHttpTests(unittest.TestCase):

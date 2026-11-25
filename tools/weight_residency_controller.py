@@ -19,11 +19,55 @@ recognised; the controller wakes the engine before the call is dispatched.
 """
 
 import argparse
+import hashlib
 import json
+import os
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class ShrinkChannel:
+    """Ask an engine to release pages before the peer is woken."""
+
+    def __init__(self, directory, device_key, role, target_bytes, timeout_s):
+        digest = hashlib.sha1(device_key.encode()).hexdigest()[:12]
+        self.path = os.path.join(directory,
+                                 "kvcached-native-shrink-%s.json" % digest)
+        self.role = role
+        self.target_bytes = int(target_bytes)
+        self.timeout_s = float(timeout_s)
+
+    def request(self, generation):
+        payload = dict(ts=time.time(), target=self.role,
+                       bytes=self.target_bytes, generation=int(generation))
+        temporary = self.path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(temporary, self.path)
+
+    def wait(self, generation):
+        deadline = time.monotonic() + self.timeout_s
+        while time.monotonic() < deadline:
+            try:
+                with open(self.path + ".ack", encoding="utf-8") as handle:
+                    ack = json.load(handle)
+                if int(ack.get("generation", -1)) == int(generation):
+                    return int(ack.get("mapped_bytes", 0))
+            except Exception:
+                pass
+            time.sleep(0.1)
+        return None
+
+    def clear(self, generation):
+        try:
+            with open(self.path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+            if int(payload.get("generation", -1)) == int(generation):
+                os.unlink(self.path)
+        except Exception:
+            pass
 
 
 def should_sleep(*, now, last_use, hold_until, grace_s, hold_s,
@@ -86,13 +130,14 @@ class Engine:
 
 class Controller:
     def __init__(self, engines, pressure_from, grace_s, hold_s, kv_threshold,
-                 dry_run=False):
+                 dry_run=False, shrink=None):
         self.engines = {engine.name: engine for engine in engines}
         self.pressure_from = pressure_from
         self.grace_s = grace_s
         self.hold_s = hold_s
         self.kv_threshold = kv_threshold
         self.dry_run = dry_run
+        self.shrink = shrink
         self.lock = threading.Lock()
         self.last_use = {name: time.monotonic() for name in self.engines}
         self.hold_until = {name: 0.0 for name in self.engines}
@@ -110,7 +155,28 @@ class Controller:
         with self.lock:
             now = time.monotonic()
             self.last_use[target] = now
-            if self.sleeping[target]:
+            sleeping = self.sleeping[target]
+            if not sleeping:
+                # The engine may have been put to sleep by another client.
+                try:
+                    sleeping = engine.is_sleeping()
+                except Exception:  # noqa: BLE001
+                    sleeping = False
+            if sleeping:
+                generation = None
+                if self.shrink is not None and not self.dry_run:
+                    # The peer's weights need room; ask the pressure engine to
+                    # release before waking it.
+                    generation = int(time.time() * 1000)
+                    try:
+                        self.shrink.request(generation)
+                        mapped = self.shrink.wait(generation)
+                    except Exception as error:  # noqa: BLE001
+                        mapped = None
+                        self.log("shrink-failed", error=repr(error)[:160])
+                    self.log("shrink", target=target, generation=generation,
+                             mapped_bytes=mapped,
+                             target_bytes=self.shrink.target_bytes)
                 if self.dry_run:
                     self.log("wake-dry-run", target=target)
                 else:
@@ -121,6 +187,8 @@ class Controller:
                         self.log("wake-failed", target=target,
                                  error=repr(error)[:160])
                         return False
+                if generation is not None:
+                    self.shrink.clear(generation)
                 self.sleeping[target] = False
             self.hold_until[target] = now + self.hold_s
         return True
@@ -223,6 +291,14 @@ def main():
     parser.add_argument("--kv-threshold", type=float, default=0.6)
     parser.add_argument("--tick-s", type=float, default=5.0)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--handoff-dir", default="/dev/shm")
+    parser.add_argument("--device-key", default=None,
+                        help="physical device id from KVCACHED_GENERIC_LAYOUT")
+    parser.add_argument("--shrink-role", default=None,
+                        help="engine role asked to release before a wake")
+    parser.add_argument("--shrink-target-bytes", type=int,
+                        default=12 * 1024**3)
+    parser.add_argument("--shrink-timeout-s", type=float, default=5.0)
     args = parser.parse_args()
 
     engines = []
@@ -240,8 +316,16 @@ def main():
     if pressure_from not in by_name:
         raise SystemExit("pressure-from names an unknown engine")
 
+    shrink = None
+    if args.shrink_role and args.device_key:
+        shrink = ShrinkChannel(args.handoff_dir, args.device_key,
+                               args.shrink_role, args.shrink_target_bytes,
+                               args.shrink_timeout_s)
+    elif args.shrink_role and not args.device_key:
+        raise SystemExit("shrink-role requires --device-key")
     controller = Controller(engines, pressure_from, args.grace_s, args.hold_s,
-                            args.kv_threshold, dry_run=args.dry_run)
+                            args.kv_threshold, dry_run=args.dry_run,
+                            shrink=shrink)
     host, _, port = args.listen.partition(":")
     server = ThreadingHTTPServer((host or "127.0.0.1", int(port)),
                                  make_handler(controller))
