@@ -123,25 +123,55 @@ class NativeElasticWorker(NPUWorker):
 
                 setattr(torch.npu.NPUGraph, method, traced)
 
+    def _offload_scope(self):
+        """Pages eviction cannot free: the blocks held by live requests."""
+        owners = getattr(self.native_owners, '_owners', None)
+        if not isinstance(owners, dict):
+            return None
+        blocks = owners.get('requests')
+        if not blocks:
+            return {}
+        try:
+            return self.native_owners.layout.pages_for(list(blocks))
+        except Exception as error:  # noqa: BLE001
+            print('KVCACHED_KV_OFFLOAD_SCOPE_FAILED '
+                  + repr(error)[:120], flush=True)
+            return None
+
     def sleep(self, level: int = 1) -> None:
         """Offload weights through vLLM, then optionally swap the KV to host.
 
         The arena owns the KV pages, so vLLM's sleep never releases them; the
-        opt-in hook copies every mapped page to pinned host memory and unmaps
-        it, which lets a peer reuse that memory without losing the cache. Pair
-        with KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP so the block hashes survive.
+        opt-in hook copies the live-request pages (after the shrink evicted
+        cold prefixes) to pinned host memory and unmaps them, which lets a
+        peer reuse that memory without losing resumable state. Pair with
+        KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP so block hashes survive.
         """
         super().sleep(level)
         self._kv_offload_saved = None
         if (os.getenv('KVCACHED_NATIVE_OFFLOAD_KV_ON_SLEEP') == '1'
                 and self.native_arena is not None):
-            saved = self.native_arena.offload_pages()
+            try:
+                budget = int(os.getenv(
+                    'KVCACHED_NATIVE_OFFLOAD_HOST_BUDGET_BYTES',
+                    str(16 << 30)))
+            except ValueError:
+                budget = 16 << 30
+            scope = self._offload_scope()
+            saved = self.native_arena.offload_pages(pages=scope,
+                                                    budget_bytes=budget)
+            if saved is None:
+                print('KVCACHED_KV_OFFLOAD_SKIPPED '
+                      + json.dumps(dict(reason='host-budget',
+                                        budget=budget)), flush=True)
+                return
             self._kv_offload_saved = saved
             pages = sum(len(item[0]) for item in saved.values()) if saved else 0
             size = (sum(int(host.numel()) for _pages, host in saved.values())
                     if saved else 0)
             print('KVCACHED_KV_OFFLOAD ' + json.dumps(
-                dict(level=level, pages=pages, bytes=size)), flush=True)
+                dict(level=level, pages=pages, bytes=size,
+                     host_budget=budget)), flush=True)
 
     def wake_up(self, tags=None) -> None:
         saved = getattr(self, '_kv_offload_saved', None)

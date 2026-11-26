@@ -35,10 +35,18 @@ class OffloadTests(unittest.TestCase):
                                for key, pages in mapped.items()}
                 self.calls = []
 
-            def reclaim(self, required):
-                self.calls.append(
-                    ("reclaim", {k: set(v) for k, v in required.items()}))
-                self.mapped = {key: set() for key in self.mapped}
+            def reclaim(self, required, eligible=None):
+                self.calls.append((
+                    "reclaim",
+                    {k: set(v) for k, v in required.items()},
+                    None if eligible is None
+                    else {k: set(v) for k, v in eligible.items()}))
+                if eligible is None:
+                    self.mapped = {key: set(v)
+                                   for key, v in required.items()}
+                else:
+                    for key in self.mapped:
+                        self.mapped[key] -= set(eligible.get(key, set()))
                 return 8
 
             def ensure(self, desired):
@@ -72,6 +80,21 @@ class OffloadTests(unittest.TestCase):
             arena.raw["k"][8:12],
             self.torch.arange(8, 12, dtype=self.torch.uint8)))
         self.assertEqual(arena.residency.calls[-1][0], "ensure")
+
+    def test_subset_offload_keeps_the_rest_resident(self):
+        arena = self.make_arena({"k": {0, 8}})
+        saved = arena.offload_pages(pages={"k": {0}})
+        self.assertEqual(saved["k"][0], [0])
+        self.assertEqual(arena.residency.mapped["k"], {8})
+        _name, required, eligible = arena.residency.calls[0]
+        self.assertEqual(required["k"], {8})
+        self.assertEqual(eligible["k"], {0})
+
+    def test_budget_refuses_the_swap_instead_of_truncating(self):
+        arena = self.make_arena({"k": {0, 8}})
+        self.assertIsNone(arena.offload_pages(budget_bytes=4))
+        self.assertEqual(arena.residency.mapped["k"], {0, 8})
+        self.assertEqual(arena.residency.calls, [])
 
     def test_empty_offload_is_a_noop(self):
         arena = self.make_arena({"k": set()})

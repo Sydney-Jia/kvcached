@@ -340,8 +340,15 @@ class NativeStorageArena:
                 break
         return chunk
 
-    def offload_pages(self):
-        """Copy every mapped KV page to pinned host memory and release it.
+    def offload_pages(self, pages=None, budget_bytes=None):
+        """Copy selected KV pages to pinned host memory and release them.
+
+        ``pages`` restricts the swap to the callers' page set (normally the
+        blocks held by in-flight requests, which eviction cannot free); the
+        default swaps everything mapped. Pages outside the selection stay
+        resident. ``budget_bytes`` bounds the pinned host allocation: a swap
+        that would exceed it is refused (returns None) instead of being
+        truncated, because a half-swapped active set cannot resume.
 
         The scheduler keeps its block metadata when the sleep hook asks for
         prefix retention, so the pages can come back byte-identical; the arena
@@ -349,14 +356,30 @@ class NativeStorageArena:
         until restore_pages().
         """
         with self._lock:
-            saved = {}
-            for key, pages in list(self.residency.mapped.items()):
+            source = self.residency.mapped if pages is None else pages
+            selected = {}
+            total = 0
+            for key, page_set in source.items():
                 tensor = self.raw.get(key)
                 storage = self.residency.storages.get(key)
-                if tensor is None or storage is None or not pages:
+                if tensor is None or storage is None:
                     continue
-                page_bytes = storage.page_bytes
-                ordered = sorted(pages)
+                wanted = set(page_set) & set(self.residency.mapped.get(key, ()))
+                if not wanted:
+                    continue
+                size = len(wanted) * storage.page_bytes
+                if budget_bytes is not None and total + size > budget_bytes:
+                    print('KVCACHED_KV_OFFLOAD_BUDGET ' + json.dumps(dict(
+                        requested=total + size, budget=int(budget_bytes))),
+                        flush=True)
+                    return None
+                selected[key] = wanted
+                total += size
+            saved = {}
+            for key, wanted in selected.items():
+                tensor = self.raw[key]
+                page_bytes = self.residency.storages[key].page_bytes
+                ordered = sorted(wanted)
                 try:
                     host = torch.empty(len(ordered) * page_bytes,
                                        dtype=torch.uint8, pin_memory=True)
@@ -368,10 +391,13 @@ class NativeStorageArena:
                         tensor[offset:offset + page_bytes])
                 saved[key] = (ordered, host)
             if saved:
-                # Every copy above is synchronous, so the whole mapped set can
-                # retire in one fenced transition.
-                self.residency.reclaim(
-                    {key: set() for key in self.residency.mapped})
+                # Every copy above is synchronous, so the selected pages can
+                # retire in one fenced transition; the rest stay resident.
+                remaining = {key: set(mapped) - selected.get(key, set())
+                             for key, mapped in self.residency.mapped.items()}
+                eligible = {key: set(selected.get(key, set()))
+                            for key in self.residency.mapped}
+                self.residency.reclaim(remaining, eligible=eligible)
             return saved
 
     def restore_pages(self, saved):
