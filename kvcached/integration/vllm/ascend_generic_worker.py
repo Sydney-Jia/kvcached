@@ -125,6 +125,10 @@ class NativeElasticWorker(NPUWorker):
 
     def _offload_scope(self):
         """Pages eviction cannot free: the blocks held by live requests."""
+        if os.getenv('KVCACHED_NATIVE_OFFLOAD_KV_SCOPE', 'active') == 'all':
+            # Validation/debug: swap the whole mapped set, including the
+            # prefixes a paused engine would otherwise resume with.
+            return None
         owners = getattr(self.native_owners, '_owners', None)
         if not isinstance(owners, dict):
             return None
@@ -510,6 +514,11 @@ class NativeElasticWorker(NPUWorker):
                     time.sleep(0.02)
                 try:
                     grown = self.native_arena.ensure(required)
+                    # A prefix that was swapped to host comes back before this
+                    # step reads it; stale copies are dropped by hash.
+                    hashes = getattr(snapshot, 'hashes', None)
+                    if hashes:
+                        native_gate.restore_offloaded(hashes)
                     if reclaimed:
                         native_gate.clear_peer_release()
                     return grown

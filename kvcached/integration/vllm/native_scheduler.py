@@ -18,6 +18,24 @@ class NativeResidencyScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self._kvcached_epoch = 0
         self._native_admission = None
+        # Optional budget-derived running limit: vLLM fixes max_num_seqs at
+        # boot, which is a poor proxy for KV usage (six 49k-token requests need
+        # 21 GiB). The limit below is recomputed from live free memory so the
+        # room a sleeping peer needs for its wake is never committed.
+        self._configured_max_num_seqs = getattr(
+            self, 'max_num_running_reqs', None)
+        self._dynamic_seqs = os.getenv('KVCACHED_NATIVE_DYNAMIC_SEQS') == '1'
+        if self._dynamic_seqs:
+            try:
+                self._wake_reserve_bytes = int(os.getenv(
+                    'KVCACHED_NATIVE_WAKE_RESERVE_BYTES', str(39 << 30)))
+                self._seq_kv_bytes = max(1, int(os.getenv(
+                    'KVCACHED_NATIVE_SEQ_KV_BYTES', str(1536 << 20))))
+                self._budget_margin_bytes = int(os.getenv(
+                    'KVCACHED_NATIVE_BUDGET_MARGIN_BYTES', str(2 << 30)))
+            except ValueError:
+                self._dynamic_seqs = False
+            self._dynamic_seq_logged = None
         # Gate retirement runs in the worker processes. When those are the same
         # process (in-process TP1 executor) the scheduler calls the arena
         # directly; otherwise it asks every rank once per idle/pressure point.
@@ -78,7 +96,39 @@ class NativeResidencyScheduler(Scheduler):
             executor.native_admission = self._native_admission
             self._native_admission.reconcile()
 
+    def _apply_dynamic_seq_limit(self):
+        """Admit by KV budget instead of a fixed sequence count.
+
+        free + mapped is the memory left after retiring every resident KV
+        page; the wake reserve and a margin come out of it, and the remainder
+        is how much *active* KV the engine may hold. Anything beyond that waits
+        in the scheduler's queue without holding KV, so a sleeping peer can
+        always map its weights.
+        """
+        if not native_gate.installed():
+            return
+        try:
+            import torch
+            free = int(torch.npu.mem_get_info()[0])
+        except Exception:  # noqa: BLE001
+            return
+        mapped = int(native_gate.mapped_bytes())
+        budget = (free + mapped - self._wake_reserve_bytes
+                  - self._budget_margin_bytes)
+        limit = max(1, int(budget // self._seq_kv_bytes))
+        limit = min(limit, self._configured_max_num_seqs)
+        if limit != self.max_num_running_reqs:
+            self.max_num_running_reqs = limit
+            if self._dynamic_seq_logged != limit:
+                self._dynamic_seq_logged = limit
+                print('KVCACHED_DYNAMIC_SEQS ' + json.dumps(dict(
+                    limit=limit, budget_bytes=budget, free_bytes=free,
+                    mapped_bytes=mapped, reserve=self._wake_reserve_bytes)),
+                    flush=True)
+
     def schedule(self, *args, **kwargs):
+        if getattr(self, '_dynamic_seqs', False):
+            self._apply_dynamic_seq_limit()
         admission = self._native_admission
         denied_before = admission.denied_allocations if admission is not None else 0
         if admission is not None:
@@ -147,9 +197,20 @@ class NativeResidencyScheduler(Scheduler):
         # The pinned multiprocess executor pickles SchedulerOutput, including
         # this side channel. Workers reject a missing/stale side channel rather
         # than continuing with incomplete ownership after transport changes.
+        offloaded = native_gate.offloaded_block_ids()
+        hash_snapshot = {}
+        if offloaded:
+            pool = self.kv_cache_manager.coordinator.block_pool
+            for block_id in offloaded:
+                if 0 <= block_id < len(pool.blocks):
+                    block_hash = getattr(pool.blocks[block_id], 'block_hash',
+                                         None)
+                    if block_hash is not None:
+                        hash_snapshot[block_id] = block_hash
         output.kvcached_ownership = snapshot_ownership(
             self.kv_cache_manager.coordinator, output,
-            epoch=self._kvcached_epoch, decode_group=get_group_id)
+            epoch=self._kvcached_epoch, decode_group=get_group_id,
+            hashes=hash_snapshot)
         if (admission is not None and not output.total_num_scheduled_tokens
                 and admission.denied_allocations > denied_before):
             # The engine still processes cancellation/control between steps.
@@ -190,14 +251,23 @@ class NativeResidencyScheduler(Scheduler):
         Called both at an empty step and between busy steps: the peer must get
         a truthful mapped-bytes answer before the controller wakes it.
         """
-        evicted = self._evict_cold_prefixes(limit)
-        reclaimed = native_gate.reclaim_excluding(evicted)
+        moved = 0
+        if os.getenv('KVCACHED_NATIVE_HANDOFF_OFFLOAD') == '1':
+            # Preserve the evicted prefixes on host instead of recomputing
+            # them after the peer sleeps again.
+            moved = self._offload_cold_prefixes(limit)
+        if moved > 0:
+            evicted = []
+            reclaimed = 0
+        else:
+            evicted = self._evict_cold_prefixes(limit)
+            reclaimed = native_gate.reclaim_excluding(evicted)
         mapped = native_gate.mapped_bytes()
         native_gate.ack_shrink(shrink['generation'], mapped)
         print('KVCACHED_NATIVE_SHRINK ' + json.dumps(dict(
             role=native_gate.role(), blocks=len(evicted),
-            reclaimed_bytes=reclaimed, mapped_bytes=mapped,
-            generation=shrink['generation'])), flush=True)
+            offload_bytes=moved, reclaimed_bytes=reclaimed,
+            mapped_bytes=mapped, generation=shrink['generation'])), flush=True)
 
     def _shrink_blocks(self, shrink):
         """Cold blocks to evict so mapped bytes fall to the requested target.
@@ -223,12 +293,11 @@ class NativeResidencyScheduler(Scheduler):
         per_block = max(1, mapped // total)
         return max(1, (mapped - target) // per_block + 1)
 
-    def _evict_cold_prefixes(self, limit=None):
-        """Evict idle prefix blocks; return the block ids that left the pool.
+    def _select_cold_nodes(self, limit=None):
+        """Free prefix nodes that may leave the pool; nothing is evicted here.
 
-        Only called at an empty scheduling point; the pages become unowned, so
-        the idle retirement that follows can release them. Never touches active
-        blocks, reuse watchers or hash aliases.
+        Only called at an empty scheduling point. Active blocks, reuse watchers
+        and hash aliases are never touched.
         """
         if limit is None:
             try:
@@ -254,11 +323,13 @@ class NativeResidencyScheduler(Scheduler):
         now = time.monotonic()
         candidates = []
         selected = set()
+        by_id = {}
         for node in nodes:
             if (not node.is_null and node.ref_cnt == 0
                     and node.block_id not in pool._reuse_watchers
                     and (node.block_hash is not None
                          or aliases.get(node.block_id))):
+                by_id[node.block_id] = node
                 if tracker is None:
                     selected.add(node.block_id)
                     if len(selected) >= limit:
@@ -271,12 +342,34 @@ class NativeResidencyScheduler(Scheduler):
         if tracker is not None:
             selected = set(native_value.select_evictions(
                 candidates, limit, native_value.floor_blocks(), len(aliases)))
-        if not selected:
+        return [by_id[block_id] for block_id in selected if block_id in by_id]
+
+    def _evict_cold_prefixes(self, limit=None):
+        """Evict idle prefix blocks; return the block ids that left the pool."""
+        nodes = self._select_cold_nodes(limit)
+        if not nodes:
             return []
-        pool.evict_blocks(selected)
-        if tracker is not None:
-            tracker.forget(selected)
-        return list(selected)
+        block_ids = {node.block_id for node in nodes}
+        # A block that leaves the cache must not keep a host copy: its pages
+        # can be reassigned to a different prefix.
+        native_gate.drop_offloaded(block_ids)
+        pool = self.kv_cache_manager.coordinator.block_pool
+        pool.evict_blocks(block_ids)
+        if self._prefix_value is not None:
+            self._prefix_value.forget(block_ids)
+        return list(block_ids)
+
+    def _offload_cold_prefixes(self, limit=None):
+        """Move cold prefix pages to host; the blocks stay registered."""
+        nodes = self._select_cold_nodes(limit)
+        hashes = {}
+        for node in nodes:
+            block_hash = getattr(node, 'block_hash', None)
+            if block_hash is not None:
+                hashes[node.block_id] = block_hash
+        if not hashes:
+            return 0
+        return native_gate.offload_blocks(hashes)
 
     def _release_cold_prefix(self, limit=None):
         return len(self._evict_cold_prefixes(limit))

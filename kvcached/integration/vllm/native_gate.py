@@ -303,3 +303,143 @@ def reclaim_idle():
         print('KVCACHED_NATIVE_GATE_RECLAIM ' + json.dumps(
             dict(reclaimed=reclaimed)), flush=True)
     return reclaimed
+
+
+# --- Host-backed prefix cache -------------------------------------------
+# Cold prefix pages can move to host while their blocks stay registered in
+# vLLM's prefix cache. A later hit restores the bytes before the step runs; a
+# block that is evicted or reused drops its copy, so a stale page can never be
+# written into a block that now holds a different prefix.
+_offload_pages = {}    # (storage key, page offset) -> (flat host buffer, index, page_bytes)
+_offload_blocks = {}   # block id -> {"hash": block hash, "pages": [(key, offset), ...]}
+_offload_bytes = 0
+
+
+def offloaded_block_ids():
+    return tuple(_offload_blocks)
+
+
+def offload_status():
+    return {"blocks": len(_offload_blocks), "pages": len(_offload_pages),
+            "bytes": _offload_bytes}
+
+
+def _offload_budget():
+    try:
+        return int(os.getenv('KVCACHED_NATIVE_OFFLOAD_HOST_BUDGET_BYTES',
+                             str(16 << 30)))
+    except ValueError:
+        return 16 << 30
+
+
+def _block_pages(block_ids):
+    layout = _owners.layout
+    pages = {}
+    for block_id in block_ids:
+        pairs = [(group, block_id) for group in layout.groups]
+        for key, offsets in layout.pages_for(pairs).items():
+            pages.setdefault(key, set()).update(offsets)
+    return pages
+
+
+def drop_offloaded(block_ids):
+    """Forget host copies of blocks that left the prefix cache."""
+    global _offload_bytes
+    dropped = 0
+    for block_id in block_ids:
+        entry = _offload_blocks.pop(block_id, None)
+        if entry is None:
+            continue
+        for key, offset in entry['pages']:
+            value = _offload_pages.pop((key, offset), None)
+            if value is not None:
+                _offload_bytes -= value[2]
+        dropped += 1
+    return dropped
+
+
+def offload_blocks(block_hashes, budget_bytes=None):
+    """Move the given blocks' mapped KV pages to host; the blocks stay cached.
+
+    The caller keeps the block hashes registered, so a later hit lands on the
+    same block id and restore_offloaded() puts the bytes back. All-or-nothing:
+    a selection over the host budget is refused so the caller can evict instead.
+    """
+    global _offload_bytes
+    if _arena is None or _owners is None or not block_hashes:
+        return 0
+    if budget_bytes is None:
+        budget_bytes = _offload_budget()
+    plan = {}
+    selected = {}
+    for block_id, block_hash in block_hashes.items():
+        if block_id in _offload_blocks:
+            continue
+        pairs = set()
+        for key, offsets in _block_pages([block_id]).items():
+            for offset in offsets:
+                if (key, offset) not in _offload_pages:
+                    pairs.add((key, offset))
+        if not pairs:
+            continue
+        plan[block_id] = (block_hash, pairs)
+        for key, offset in pairs:
+            selected.setdefault(key, set()).add(offset)
+    if not plan:
+        return 0
+    saved = _arena.offload_pages(pages=selected, budget_bytes=budget_bytes)
+    if saved is None:
+        return 0
+    moved = 0
+    for key, (ordered, host) in saved.items():
+        page_bytes = _arena.residency.storages[key].page_bytes
+        for index, offset in enumerate(ordered):
+            _offload_pages[(key, offset)] = (host, index, page_bytes)
+            moved += page_bytes
+    for block_id, (block_hash, pairs) in plan.items():
+        kept = [pair for pair in pairs if pair in _offload_pages]
+        if kept:
+            _offload_blocks[block_id] = {"hash": block_hash, "pages": kept}
+    _offload_bytes += moved
+    print('KVCACHED_KV_OFFLOAD_HOST ' + json.dumps(dict(
+        blocks=len(_offload_blocks), pages=len(_offload_pages),
+        bytes=_offload_bytes, budget=budget_bytes)), flush=True)
+    return moved
+
+
+def restore_offloaded(block_hashes):
+    """Restore blocks whose published hash still matches the stored prefix."""
+    if not _offload_blocks or not block_hashes:
+        return 0
+    restored = 0
+    for block_id, current_hash in list(block_hashes.items()):
+        entry = _offload_blocks.get(block_id)
+        if entry is None:
+            continue
+        if entry['hash'] != current_hash:
+            drop_offloaded([block_id])
+            continue
+        pairs = [pair for pair in entry['pages'] if pair in _offload_pages]
+        if not pairs:
+            drop_offloaded([block_id])
+            continue
+        wanted = {}
+        for key, offset in pairs:
+            wanted.setdefault(key, set()).add(offset)
+        try:
+            _arena.ensure(wanted)
+        except Exception as error:  # noqa: BLE001
+            print('KVCACHED_KV_RESTORE_FAILED ' + repr(error)[:160], flush=True)
+            drop_offloaded([block_id])
+            continue
+        for key, offset in pairs:
+            host, index, page_bytes = _offload_pages.pop((key, offset))
+            _arena.raw[key][offset:offset + page_bytes].copy_(
+                host[index * page_bytes:(index + 1) * page_bytes])
+            restored += page_bytes
+        drop_offloaded([block_id])
+    if restored:
+        print('KVCACHED_KV_RESTORE_HOST ' + json.dumps(dict(
+            bytes=restored, blocks=len(_offload_blocks),
+            remaining_bytes=_offload_bytes)), flush=True)
+    return restored
