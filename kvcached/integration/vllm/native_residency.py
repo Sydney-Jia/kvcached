@@ -42,7 +42,8 @@ def dummy_state_owners(block_counts, num_requests):
 
 def snapshot_ownership(coordinator, output, *, epoch: int,
                        decode_group: Callable,
-                       hashes: dict | None = None) -> NativeOwnership:
+                       hashes: dict | None = None,
+                       skip_prefix: set | None = None) -> NativeOwnership:
     managers = tuple(coordinator.single_type_managers)
     if not managers or epoch < 1:
         raise ValueError("Native residency requires groups and a positive epoch")
@@ -78,6 +79,10 @@ def snapshot_ownership(coordinator, output, *, epoch: int,
     for index, block in enumerate(blocks):
         if block.block_id != index:
             raise ValueError("Native block identity is not indexed by pool position")
+        if skip_prefix and index in skip_prefix:
+            # Pages of a host-backed prefix are released; publishing it as a
+            # prefix owner would make every transition map them again.
+            continue
         block_hashes = set(aliases.get(index, ()))
         if block.block_hash is not None:
             block_hashes.add(block.block_hash)

@@ -221,7 +221,7 @@ class NativeResidencyScheduler(Scheduler):
         output.kvcached_ownership = snapshot_ownership(
             self.kv_cache_manager.coordinator, output,
             epoch=self._kvcached_epoch, decode_group=get_group_id,
-            hashes=hash_snapshot)
+            hashes=hash_snapshot, skip_prefix=set(offloaded))
         if (admission is not None and not output.total_num_scheduled_tokens
                 and admission.denied_allocations > denied_before):
             # The engine still processes cancellation/control between steps.
@@ -279,14 +279,19 @@ class NativeResidencyScheduler(Scheduler):
                 if chunk <= 0:
                     break
                 moved += chunk
+        evicted = []
+        reclaimed = 0
+        if target > 0 and native_gate.mapped_bytes() > target:
+            # Retire every page the engine does not own any more (evicted or
+            # garbage pages still mapped from earlier steps), without pulling
+            # the host-backed prefixes back.
+            reclaimed = native_gate.reclaim_excluding(
+                list(native_gate.offloaded_block_ids()))
         if target > 0 and native_gate.mapped_bytes() > target:
             # The host store could not take the rest: guarantee the wake room
             # the way the old path did.
             evicted = self._evict_cold_prefixes(limit)
-            reclaimed = native_gate.reclaim_excluding(evicted)
-        else:
-            evicted = []
-            reclaimed = 0
+            reclaimed += native_gate.reclaim_excluding(evicted)
         mapped = native_gate.mapped_bytes()
         native_gate.ack_shrink(shrink['generation'], mapped)
         print('KVCACHED_NATIVE_SHRINK ' + json.dumps(dict(
