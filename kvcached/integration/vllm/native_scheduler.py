@@ -263,16 +263,30 @@ class NativeResidencyScheduler(Scheduler):
         a truthful mapped-bytes answer before the controller wakes it.
         """
         moved = 0
+        try:
+            target = int(shrink.get('bytes') or 0)
+        except (TypeError, ValueError):
+            target = 0
         if os.getenv('KVCACHED_NATIVE_HANDOFF_OFFLOAD') == '1':
             # Preserve the evicted prefixes on host instead of recomputing
-            # them after the peer sleeps again.
-            moved = self._offload_cold_prefixes(limit)
-        if moved > 0:
-            evicted = []
-            reclaimed = 0
-        else:
+            # them after the peer sleeps again. One selection may not reach
+            # the target (aliases, watchers, host budget), so keep going in
+            # bounded rounds.
+            for _ in range(8):
+                if target > 0 and native_gate.mapped_bytes() <= target:
+                    break
+                chunk = self._offload_cold_prefixes(limit)
+                if chunk <= 0:
+                    break
+                moved += chunk
+        if target > 0 and native_gate.mapped_bytes() > target:
+            # The host store could not take the rest: guarantee the wake room
+            # the way the old path did.
             evicted = self._evict_cold_prefixes(limit)
             reclaimed = native_gate.reclaim_excluding(evicted)
+        else:
+            evicted = []
+            reclaimed = 0
         mapped = native_gate.mapped_bytes()
         native_gate.ack_shrink(shrink['generation'], mapped)
         print('KVCACHED_NATIVE_SHRINK ' + json.dumps(dict(
@@ -335,8 +349,10 @@ class NativeResidencyScheduler(Scheduler):
         candidates = []
         selected = set()
         by_id = {}
+        offloaded = set(native_gate.offloaded_block_ids())
         for node in nodes:
             if (not node.is_null and node.ref_cnt == 0
+                    and node.block_id not in offloaded
                     and node.block_id not in pool._reuse_watchers
                     and (node.block_hash is not None
                          or aliases.get(node.block_id))):
