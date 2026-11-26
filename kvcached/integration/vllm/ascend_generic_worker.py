@@ -646,3 +646,44 @@ class NativeElasticWorker(NPUWorker):
                       elapsed_ms=(time.monotonic() - started) * 1000)
         print('KVCACHED_GENERIC_CONTROL ' + json.dumps(result), flush=True)
         return result
+
+
+def _install_sleep_prefix_patch() -> None:
+    """Keep the prefix cache across sleep when the arena retains the KV pages.
+
+    The native adapter runs with the legacy autopatcher disabled, so the hook
+    is installed here, in the process that serves the sleep utility call.
+    Only opt-in deployments with KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP=1 lose
+    vLLM's default clear-cache behaviour; the KV pages themselves are owned by
+    the arena and survive the weight offload either way.
+    """
+    try:
+        from vllm.v1.engine.core import EngineCore
+    except Exception as error:  # noqa: BLE001
+        print('KVCACHED_SLEEP_PATCH_SKIP ' + repr(error)[:120], flush=True)
+        return
+    original = getattr(EngineCore, 'sleep', None)
+    if original is None or getattr(original, '_kvcached_keep_prefix', False):
+        return
+
+    def sleep(engine, level=1, mode='abort'):
+        keep = os.getenv('KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP') == '1'
+        print('KVCACHED_SLEEP_KEEP level=%s keep=%s' % (level, keep), flush=True)
+        if level < 1 or not keep:
+            return original(engine, level, mode)
+        original_pause = engine.pause_scheduler
+
+        def pause(mode='abort', clear_cache=True):
+            return original_pause(mode=mode, clear_cache=False)
+
+        engine.pause_scheduler = pause
+        try:
+            return original(engine, level, mode)
+        finally:
+            engine.pause_scheduler = original_pause
+
+    sleep._kvcached_keep_prefix = True
+    EngineCore.sleep = sleep
+
+
+_install_sleep_prefix_patch()
