@@ -109,12 +109,23 @@ class NativeResidencyScheduler(Scheduler):
             return
         try:
             import torch
-            free = int(torch.npu.mem_get_info()[0])
+            free, total = (int(value)
+                           for value in torch.npu.mem_get_info())
         except Exception:  # noqa: BLE001
             return
         mapped = int(native_gate.mapped_bytes())
-        budget = (free + mapped - self._wake_reserve_bytes
-                  - self._budget_margin_bytes)
+        non_kv = native_gate.non_kv_bytes()
+        if non_kv:
+            # Whole-device ceiling: weights/workspaces plus the room a peer
+            # needs to restore its weights, independent of who is resident now
+            # (a wake can arrive at any media event).
+            budget = (total - int(non_kv) - self._wake_reserve_bytes
+                      - self._budget_margin_bytes)
+        else:
+            # Startup fallback before the worker publishes its footprint:
+            # free + mapped assumes the peer's weights are the reserve.
+            budget = (free + mapped - self._wake_reserve_bytes
+                      - self._budget_margin_bytes)
         limit = max(1, int(budget // self._seq_kv_bytes))
         limit = min(limit, self._configured_max_num_seqs)
         if limit != self.max_num_running_reqs:
@@ -123,8 +134,8 @@ class NativeResidencyScheduler(Scheduler):
                 self._dynamic_seq_logged = limit
                 print('KVCACHED_DYNAMIC_SEQS ' + json.dumps(dict(
                     limit=limit, budget_bytes=budget, free_bytes=free,
-                    mapped_bytes=mapped, reserve=self._wake_reserve_bytes)),
-                    flush=True)
+                    mapped_bytes=mapped, non_kv_bytes=non_kv,
+                    reserve=self._wake_reserve_bytes)), flush=True)
 
     def schedule(self, *args, **kwargs):
         if getattr(self, '_dynamic_seqs', False):

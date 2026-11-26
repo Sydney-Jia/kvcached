@@ -206,6 +206,10 @@ class NativeElasticWorker(NPUWorker):
                      reserved=torch.npu.memory_reserved())
         print('KVCACHED_NATIVE_ALLOCATOR_HANDOFF ' + json.dumps(
             dict(rank=self.rank, before=before, after=after)), flush=True)
+        # Footprint that is not KV (weights, workspaces): the budget-derived
+        # running limit needs it to bound active KV on the whole device.
+        native_gate.set_non_kv_bytes(
+            int(after['total'] - after['free']))
         arena = NativeStorageArena(self.device, vmm_ops, self._residency_fence,
                                    lazy=self.native_elastic)
         allocate = attn_utils._allocate_kv_cache

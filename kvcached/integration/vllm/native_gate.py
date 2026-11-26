@@ -310,6 +310,22 @@ def reclaim_idle():
 # vLLM's prefix cache. A later hit restores the bytes before the step runs; a
 # block that is evicted or reused drops its copy, so a stale page can never be
 # written into a block that now holds a different prefix.
+_non_kv_bytes = None
+
+
+def set_non_kv_bytes(value):
+    """Device bytes the pressure engine uses outside its KV arena."""
+    global _non_kv_bytes
+    try:
+        _non_kv_bytes = int(value)
+    except (TypeError, ValueError):
+        _non_kv_bytes = None
+
+
+def non_kv_bytes():
+    return _non_kv_bytes
+
+
 _offload_pages = {}    # (storage key, page offset) -> (flat host buffer, index, page_bytes)
 _offload_blocks = {}   # block id -> {"hash": block hash, "pages": [(key, offset), ...]}
 _offload_bytes = 0
