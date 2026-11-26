@@ -98,6 +98,12 @@ def snapshot_ownership(coordinator, output, *, epoch: int,
     for copy in output.kv_cache_block_copies or ():
         all_groups("step-io", copy.src_block_id)
         all_groups("step-io", copy.dst_block_id)
+    # Only blocks scheduled this step may be restored: handing every offloaded
+    # block to the worker would pull the whole host cache back every step.
+    requested_blocks = {block for _group, block in owners['requests']}
+    wanted_hashes = {block_id: value
+                     for block_id, value in (hashes or {}).items()
+                     if block_id in requested_blocks}
     return NativeOwnership(1, epoch, count, groups,
                            {key: tuple(sorted(value)) for key, value in owners.items()},
-                           dict(hashes or {}))
+                           wanted_hashes)
