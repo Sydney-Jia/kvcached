@@ -311,9 +311,16 @@ class Controller:
                 own = engine.metrics()
             except Exception:
                 own = {}
+            running = int(own.get("running", 0))
+            waiting = int(own.get("waiting", 0))
             with self.lock:
                 now = time.monotonic()
                 sleeping = self.sleeping[name]
+                if running > 0 or waiting > 0:
+                    # Activity also refreshes the window: the engine must then
+                    # be idle for hold_s before it may sleep again, which
+                    # keeps a burst of media calls inside one wake.
+                    self.last_use[name] = now
                 last_use = self.last_use[name]
                 hold_until = self.hold_until[name]
             if not sleeping:
@@ -326,8 +333,6 @@ class Controller:
                 if sleeping:
                     with self.lock:
                         self.sleeping[name] = True
-            running = int(own.get("running", 0))
-            waiting = int(own.get("waiting", 0))
             if sleeping and (running > 0 or waiting > 0):
                 # Work reached the engine without (or racing) a hint: waking
                 # is the only way it can finish, so undo the sleep.

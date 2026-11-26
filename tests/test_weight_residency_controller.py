@@ -182,6 +182,18 @@ class ControllerPressureTests(unittest.TestCase):
         subject.tick()
         self.assertEqual(vlm.posts, ["/sleep?level=1"])
 
+    def test_engine_activity_refreshes_the_awake_window(self):
+        llm = StubEngine("llm", {"kv_usage": 0.5})
+        vlm = StubEngine("vlm", {"running": 1.0, "waiting": 0.0})
+        subject = controller.Controller([llm, vlm], pressure_from="llm",
+                                        grace_s=0.0, hold_s=10.0,
+                                        kv_threshold=0.3)
+        subject.last_use["vlm"] = -1e9  # pretend the last use is ancient
+        subject.tick()                  # sees the running request
+        vlm.payload["running"] = 0.0
+        subject.tick()                  # idle, but inside the refreshed hold
+        self.assertEqual(vlm.posts, [])
+
     def test_queued_work_wakes_a_sleeping_engine_without_a_hint(self):
         llm = StubEngine("llm", {"kv_usage": 0.5})
         vlm = StubEngine("vlm", {"running": 0.0, "waiting": 1.0})
