@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+"""KV page swap-out: copy mapped pages to host, release, restore."""
+
+import importlib.util
+from pathlib import Path
+import sys
+import threading
+import unittest
+
+ROOT = Path(__file__).parents[1]
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+
+
+@unittest.skipUnless(HAS_TORCH, "torch is required for the page copy test")
+class OffloadTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT))
+        spec = importlib.util.spec_from_file_location(
+            "native_storage_under_test",
+            ROOT / "kvcached/integration/vllm/native_storage.py")
+        cls.module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = cls.module
+        spec.loader.exec_module(cls.module)
+        cls.torch = __import__("torch")
+
+    def make_arena(self, mapped):
+        class Storage:
+            page_bytes = 4
+
+        class Residency:
+            def __init__(self):
+                self.storages = {"k": Storage()}
+                self.mapped = {key: set(pages)
+                               for key, pages in mapped.items()}
+                self.calls = []
+
+            def reclaim(self, required):
+                self.calls.append(
+                    ("reclaim", {k: set(v) for k, v in required.items()}))
+                self.mapped = {key: set() for key in self.mapped}
+                return 8
+
+            def ensure(self, desired):
+                self.calls.append(
+                    ("ensure", {k: set(v) for k, v in desired.items()}))
+                self.mapped = {key: set(v) for key, v in desired.items()}
+                return 8
+
+        arena = object.__new__(self.module.NativeStorageArena)
+        arena._lock = threading.RLock()
+        arena.raw = {"k": self.torch.arange(16, dtype=self.torch.uint8)}
+        arena.residency = Residency()
+        return arena
+
+    def test_offload_copies_every_mapped_page_and_releases_it(self):
+        arena = self.make_arena({"k": {0, 8}})
+        saved = arena.offload_pages()
+        ordered, host = saved["k"]
+        self.assertEqual(ordered, [0, 8])
+        self.assertEqual(int(host.numel()), 8)
+        self.assertEqual(arena.residency.mapped["k"], set())
+        self.assertEqual(arena.residency.calls[0][0], "reclaim")
+
+        # Remapping zeroes the pages; the restore must bring the bytes back.
+        arena.raw["k"].zero_()
+        self.assertEqual(arena.restore_pages(saved), 8)
+        self.assertTrue(self.torch.equal(
+            arena.raw["k"][0:4],
+            self.torch.arange(0, 4, dtype=self.torch.uint8)))
+        self.assertTrue(self.torch.equal(
+            arena.raw["k"][8:12],
+            self.torch.arange(8, 12, dtype=self.torch.uint8)))
+        self.assertEqual(arena.residency.calls[-1][0], "ensure")
+
+    def test_empty_offload_is_a_noop(self):
+        arena = self.make_arena({"k": set()})
+        self.assertEqual(arena.offload_pages(), {})
+        self.assertEqual(arena.restore_pages({}), 0)
+        self.assertEqual(arena.residency.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

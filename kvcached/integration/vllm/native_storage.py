@@ -340,6 +340,58 @@ class NativeStorageArena:
                 break
         return chunk
 
+    def offload_pages(self):
+        """Copy every mapped KV page to pinned host memory and release it.
+
+        The scheduler keeps its block metadata when the sleep hook asks for
+        prefix retention, so the pages can come back byte-identical; the arena
+        alone cannot reattach them to blocks. Host copies stay with the caller
+        until restore_pages().
+        """
+        with self._lock:
+            saved = {}
+            for key, pages in list(self.residency.mapped.items()):
+                tensor = self.raw.get(key)
+                storage = self.residency.storages.get(key)
+                if tensor is None or storage is None or not pages:
+                    continue
+                page_bytes = storage.page_bytes
+                ordered = sorted(pages)
+                try:
+                    host = torch.empty(len(ordered) * page_bytes,
+                                       dtype=torch.uint8, pin_memory=True)
+                except Exception:  # noqa: BLE001
+                    host = torch.empty(len(ordered) * page_bytes,
+                                       dtype=torch.uint8)
+                for index, offset in enumerate(ordered):
+                    host[index * page_bytes:(index + 1) * page_bytes].copy_(
+                        tensor[offset:offset + page_bytes])
+                saved[key] = (ordered, host)
+            if saved:
+                # Every copy above is synchronous, so the whole mapped set can
+                # retire in one fenced transition.
+                self.residency.reclaim(
+                    {key: set() for key in self.residency.mapped})
+            return saved
+
+    def restore_pages(self, saved):
+        """Map and reload the pages captured by offload_pages()."""
+        if not saved:
+            return 0
+        with self._lock:
+            self.residency.ensure(
+                {key: set(pages) for key, (pages, _host) in saved.items()})
+            restored = 0
+            for key, (ordered, host) in saved.items():
+                tensor = self.raw.get(key)
+                storage = self.residency.storages[key]
+                page_bytes = storage.page_bytes
+                for index, offset in enumerate(ordered):
+                    tensor[offset:offset + page_bytes].copy_(
+                        host[index * page_bytes:(index + 1) * page_bytes])
+                    restored += page_bytes
+            return restored
+
     def transition(self, desired, *, spare_bytes=0, limit_bytes=None, keep=()):
         with self._lock:
             return self._timed('transition', self._transition, desired, spare_bytes,

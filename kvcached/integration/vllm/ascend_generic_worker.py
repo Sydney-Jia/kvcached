@@ -52,6 +52,8 @@ class NativeElasticWorker(NPUWorker):
                 raise ValueError(f"{axis} requires an additional distributed lifetime contract")
         self.native_arena = None
         self.native_owners = None
+        # Pages saved by the opt-in KV offload; restored before wake resumes.
+        self._kv_offload_saved = None
         self.native_epoch = 0
         self.native_capacity_enabled = os.getenv('KVCACHED_NATIVE_CAPACITY') == '1'
         # Sparse physical mapping is a residency property, not an admission
@@ -120,6 +122,35 @@ class NativeElasticWorker(NPUWorker):
                     return result
 
                 setattr(torch.npu.NPUGraph, method, traced)
+
+    def sleep(self, level: int = 1) -> None:
+        """Offload weights through vLLM, then optionally swap the KV to host.
+
+        The arena owns the KV pages, so vLLM's sleep never releases them; the
+        opt-in hook copies every mapped page to pinned host memory and unmaps
+        it, which lets a peer reuse that memory without losing the cache. Pair
+        with KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP so the block hashes survive.
+        """
+        super().sleep(level)
+        self._kv_offload_saved = None
+        if (os.getenv('KVCACHED_NATIVE_OFFLOAD_KV_ON_SLEEP') == '1'
+                and self.native_arena is not None):
+            saved = self.native_arena.offload_pages()
+            self._kv_offload_saved = saved
+            pages = sum(len(item[0]) for item in saved.values()) if saved else 0
+            size = (sum(int(host.numel()) for _pages, host in saved.values())
+                    if saved else 0)
+            print('KVCACHED_KV_OFFLOAD ' + json.dumps(
+                dict(level=level, pages=pages, bytes=size)), flush=True)
+
+    def wake_up(self, tags=None) -> None:
+        saved = getattr(self, '_kv_offload_saved', None)
+        if saved:
+            restored = self.native_arena.restore_pages(saved)
+            self._kv_offload_saved = None
+            print('KVCACHED_KV_RESTORE ' + json.dumps(
+                dict(bytes=restored)), flush=True)
+        super().wake_up(tags)
 
     def initialize_from_config(self, kv_cache_config):
         from kvcached import vmm_ops
