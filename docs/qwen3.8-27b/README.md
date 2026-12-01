@@ -1,4 +1,4 @@
-# Qwen3.8/3.6 双引擎实验用到的 vLLM 核心包补丁
+# Qwen3.8-27B 双引擎实验用到的 vLLM 核心包补丁
 
 本目录记录实验期间对 **vLLM 核心包**（`/opt/a5-python/lib/python3.11/site-packages/vllm`，版本 `0.31.0.dev0+gc4df37df`）的两处修改。
 **vllm-ascend 未被修改**；只使用了它的扩展点（`--worker-cls`、`--scheduler-cls`、`--enable-sleep-mode`、`CaMemAllocator`）。
@@ -54,7 +54,7 @@
 
 ## 应用与回滚
 
-- 应用：`python _patch_vllm_offload.py`（本目录与 `experiments/a5_dual_sleep/` 各有一份；脚本幂等，检测到已打补丁会跳过）。
+- 应用：`python experiments/a5_dual_sleep/_patch_vllm_offload.py`（脚本唯一存放位置；幂等，检测到已打补丁会跳过）。
 - 回滚：把 `*.orig-20261128` 备份拷回原路径（已核实备份与打补丁后的文件**不同**，是真正的原件）：
   ```bash
   cd /opt/a5-python/lib/python3.11/site-packages/vllm
