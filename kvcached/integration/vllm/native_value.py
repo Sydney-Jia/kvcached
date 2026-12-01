@@ -45,6 +45,18 @@ def select_evictions(scored, limit, floor, cached_blocks):
     return [block_id for _, block_id in ordered[:budget]]
 
 
+def select_preserved(scored, limit):
+    """Pick the block ids with the highest reuse score.
+
+    Offloading costs a host round trip, so only prefixes that are likely to be
+    hit again are worth it; cold ones are evicted and recomputed instead.
+    """
+    if limit <= 0:
+        return []
+    ordered = sorted(scored, key=lambda item: (-item[0], item[1]))
+    return [block_id for _, block_id in ordered[:limit]]
+
+
 def note_hits(tracker, blocks):
     """Record a cache lookup that returned one block or a list of blocks."""
     if blocks is None:

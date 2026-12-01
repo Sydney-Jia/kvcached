@@ -8,6 +8,7 @@ views. Explicit metadata validation follows allocation before elastic use.
 """
 
 import json
+import math
 import os
 import threading
 import time
@@ -23,6 +24,92 @@ from kvcached.residency import Layout, Storage, block_first_spans
 from kvcached.residency_cache import SparePageCache
 
 
+def _lcm(a: int, b: int) -> int:
+    return a // math.gcd(a, b) * b
+
+
+def _plan_one_page(storage_bytes, block_bytes, granularity, group_units,
+                   target_model_bytes, cap_bytes):
+    """Pick one storage's page size from its block geometry.
+
+    ``group_units`` is the number of per-layer pages one logical block
+    touches: tensors can pack several layers (layer-outermost), so counting
+    tensors alone understates the model-level granularity.
+    """
+    gran = max(1, int(granularity))
+    if storage_bytes <= 0 or block_bytes <= 0 or block_bytes < gran:
+        return gran
+    unit = _lcm(block_bytes, gran)
+    if unit > cap_bytes or unit > storage_bytes:
+        return gran
+    per_storage_target = max(unit,
+                             int(target_model_bytes) // max(1, group_units))
+    k = max(1, int(round(per_storage_target / unit)))
+    k = min(k, max(1, int(cap_bytes) // unit),
+            max(1, int(storage_bytes) // unit))
+    return unit * k
+
+
+def plan_storage_page_sizes(kv_cache_config, granularity,
+                            target_model_bytes=192 << 20,
+                            cap_bytes=32 << 20):
+    """Plan a page size per raw KV storage before the engine allocates them.
+
+    A logical block touches one storage per attention layer. Pages must tile
+    block_stride exactly, otherwise a page at a block boundary is mapped for
+    one live block. The minimal tiling unit is lcm(block_stride, granularity);
+    the page is a multiple of it chosen so the per-group storages land near
+    the target model-level granularity. Storages whose unit exceeds the cap,
+    or that are too small, keep the VMM granularity.
+    """
+    tensors = list(getattr(kv_cache_config, 'kv_cache_tensors', []) or [])
+    num_blocks = int(getattr(kv_cache_config, 'num_blocks', 0) or 0)
+    groups = list(getattr(kv_cache_config, 'kv_cache_groups', []) or [])
+    layer_to_tensor = {}
+    for idx, tensor in enumerate(tensors):
+        for name in (getattr(tensor, 'layers', []) or []):
+            layer_to_tensor[name] = idx
+    tensor_group = {}
+    for group_id, group in enumerate(groups):
+        for name in (getattr(group, 'layer_names', []) or []):
+            idx = layer_to_tensor.get(name)
+            if idx is not None:
+                tensor_group[idx] = group_id
+    tensor_layers = {
+        idx: max(1, len(getattr(tensor, 'layers', []) or []))
+        for idx, tensor in enumerate(tensors)
+    }
+    # A logical block touches one page per layer. Tensors can pack several
+    # layers, so the multiplier is the layer count, not the tensor count.
+    group_units = {}
+    for idx, group_id in tensor_group.items():
+        group_units[group_id] = (group_units.get(group_id, 0)
+                                 + tensor_layers[idx])
+    default_units = sum(tensor_layers.values()) or max(1, len(tensors))
+    rows = []
+    for idx, tensor in enumerate(tensors):
+        size = int(getattr(tensor, 'size', 0) or 0)
+        stride = int(getattr(tensor, 'block_stride', 0) or 0)
+        if stride <= 0 and num_blocks > 0:
+            stride = max(1, size // num_blocks)
+        group_id = tensor_group.get(idx)
+        units = group_units.get(group_id, default_units)
+        page = _plan_one_page(size, stride, granularity, units,
+                              target_model_bytes, cap_bytes)
+        rows.append(dict(index=idx, size_bytes=size, block_bytes=stride,
+                         group=group_id, tensor_layers=tensor_layers[idx],
+                         group_units=units, page_bytes=page))
+    # Model-level granularity: sum over (tensor, layer) of its page bytes.
+    model_level = {}
+    for row in rows:
+        key = row['group'] if row['group'] is not None else -1
+        model_level[key] = (model_level.get(key, 0)
+                            + row['page_bytes'] * row['tensor_layers'])
+    return dict(granularity=int(granularity), pages=[r['page_bytes'] for r in rows],
+                storages=rows, num_blocks=num_blocks,
+                model_level_bytes_by_group=model_level)
+
+
 class NativeStorageArena:
     def __init__(self, device, operations, synchronize, page_bytes=2 * 1024 * 1024,
                  *, lazy=False):
@@ -30,6 +117,9 @@ class NativeStorageArena:
         self.operations = operations
         self.page_bytes = page_bytes
         self.lazy = lazy
+        # Optional per-storage page sizes (heterogeneous KV page policy).
+        self._page_policy = None
+        self._page_policy_index = 0
         # Container PID namespaces can assign identical PIDs to independent
         # engines sharing this physical device and budget file.
         self.instance_name = f'native-residency-{os.getpid()}-{uuid4().hex}'
@@ -118,9 +208,17 @@ class NativeStorageArena:
                 rows = {name: dict(calls=row['calls'],
                                    ms=round(row['host_ns'] / 1e6, 1))
                         for name, row in list(self.profile.items())}
+                retire = None
+                get_retire = getattr(self.operations, 'vmm_retire_stats', None)
+                if get_retire is not None:
+                    try:
+                        retire = {k: int(v) for k, v in get_retire(False).items()}
+                    except Exception:  # noqa: BLE001
+                        retire = None
                 print('KVCACHED_NATIVE_PROFILE_DUMP ' + json.dumps(
                     dict(instance=self.instance_name, stages=rows,
-                         mapped_bytes=self.residency.status()['mapped_bytes'])),
+                         mapped_bytes=self.residency.status()['mapped_bytes'],
+                         retire=retire)),
                     flush=True)
             except Exception:
                 pass
@@ -493,16 +591,30 @@ class NativeStorageArena:
         for start, end in runs:
             self.raw[key][start:min(end, storage.size_bytes)].zero_()
 
+    def set_page_policy(self, pages):
+        self._page_policy = [int(page) for page in pages] or None
+        self._page_policy_index = 0
+
     def allocate(self, size):
         if not self._initialized:
             self.operations.init_kvcached(str(self.device), self.page_bytes, False,
                                           self.instance_name)
             self._initialized = True
         pool_id = len(self.raw)
-        storage = Storage(str(pool_id), int(size), self.page_bytes)
+        page_bytes = self.page_bytes
+        if self._page_policy is not None:
+            if self._page_policy_index >= len(self._page_policy):
+                raise RuntimeError("storage page policy exhausted")
+            page_bytes = self._page_policy[self._page_policy_index]
+            self._page_policy_index += 1
+        if os.getenv('KVCACHED_STORAGE_PAGE_POLICY') == '1':
+            print('KVCACHED_STORAGE_ALLOC ' + json.dumps(dict(
+                pool_id=pool_id, size_bytes=int(size),
+                page_bytes=int(page_bytes))), flush=True)
+        storage = Storage(str(pool_id), int(size), page_bytes)
         tensors = self.operations.create_kv_tensors(
             storage.reservation_bytes, 1, str(self.device), 1, 1,
-            pool_id, True, self.page_bytes)
+            pool_id, True, page_bytes)
         if len(tensors) != 1:
             raise RuntimeError("Raw storage factory must return exactly one byte tensor")
         self.raw[storage.key] = tensors[0][:storage.size_bytes]

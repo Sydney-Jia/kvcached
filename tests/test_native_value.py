@@ -28,6 +28,12 @@ class SelectTests(unittest.TestCase):
         scored = [(0.9, 1), (0.1, 2), (0.5, 3)]
         self.assertEqual(value.select_evictions(scored, 2, 0, 10), [2, 3])
 
+    def test_highest_scores_are_preserved_first(self):
+        # Offload picks the warm end of the cache; eviction picks the cold end.
+        scored = [(0.9, 1), (0.1, 2), (0.5, 3)]
+        self.assertEqual(value.select_preserved(scored, 2), [1, 3])
+        self.assertEqual(value.select_preserved(scored, 0), [])
+
     def test_limit_is_respected(self):
         scored = [(index / 10, index) for index in range(5)]
         self.assertEqual(len(value.select_evictions(scored, 2, 0, 10)), 2)

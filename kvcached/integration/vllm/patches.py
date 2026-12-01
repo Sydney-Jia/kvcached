@@ -1318,9 +1318,21 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
         if self._is_already_patched(original_sleep, "sleep"):
             return True
 
+        keep_marker = os.path.join(
+            os.getenv('KVCACHED_NATIVE_HANDOFF_DIR', '/dev/shm'),
+            'kvcached-native-keep-prefix')
+
+        def _keep_prefix():
+            # File marker as well as the env: the engine core's environment
+            # is not guaranteed to carry optional integration knobs.
+            return (os.getenv('KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP') == '1'
+                    or os.path.exists(keep_marker))
+
         def _patched_sleep(engine, level: int = 1, mode: Any = "abort"):
-            if (level < 1
-                    or os.getenv('KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP') != '1'):
+            keep = _keep_prefix()
+            print('KVCACHED_SLEEP_KEEP level=%s keep=%s' % (level, keep),
+                  flush=True)
+            if level < 1 or not keep:
                 return original_sleep(engine, level, mode)
             original_pause = engine.pause_scheduler
 

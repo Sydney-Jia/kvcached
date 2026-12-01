@@ -45,7 +45,29 @@ class NativeResidencyScheduler(Scheduler):
         # long ago they were last useful instead of by queue position.
         self._prefix_value = (native_value.PrefixReuseTracker()
                               if native_value.enabled() else None)
-        if self._prefix_value is not None:
+        # A host-backed prefix comes back as one atomic mapping. When the device
+        # cannot fit that burst (the peer is awake), recomputing the prefix is
+        # slower but never fatal, so the lookup below refuses the hit instead
+        # of handing the worker a step it cannot back.
+        self._restore_gate = (os.getenv('KVCACHED_NATIVE_RESTORE_GATE', '1')
+                              != '0'
+                              and os.getenv('KVCACHED_NATIVE_CAPACITY') != '1')
+        try:
+            self._restore_reserve = max(0, int(os.getenv(
+                'KVCACHED_NATIVE_RESTORE_RESERVE_BYTES', str(1 << 30))))
+            self._relief_free_bytes = max(0, int(os.getenv(
+                'KVCACHED_NATIVE_RELIEF_FREE_BYTES', str(6 << 30))))
+            self._relief_blocks = max(1, int(os.getenv(
+                'KVCACHED_NATIVE_RELIEF_BLOCKS', '32')))
+            self._relief_interval_s = max(0.0, float(os.getenv(
+                'KVCACHED_NATIVE_RELIEF_INTERVAL_S', '2')))
+        except ValueError:
+            self._restore_gate = False
+        self._restore_credit = None
+        self._restore_skipped = 0
+        self._restore_skipped_bytes = 0
+        self._relief_last = 0.0
+        if self._prefix_value is not None or self._restore_gate:
             pool = self.kv_cache_manager.coordinator.block_pool
             original = pool.get_cached_block
             tracker = self._prefix_value
@@ -53,7 +75,10 @@ class NativeResidencyScheduler(Scheduler):
             def tracked_cached_block(block_hash, kv_cache_group_ids,
                                      _original=original, _tracker=tracker):
                 blocks = _original(block_hash, kv_cache_group_ids)
-                native_value.note_hits(_tracker, blocks)
+                if self._restore_gate and blocks:
+                    blocks = self._admit_restore(blocks)
+                if _tracker is not None and blocks:
+                    native_value.note_hits(_tracker, blocks)
                 return blocks
 
             pool.get_cached_block = tracked_cached_block
@@ -96,6 +121,66 @@ class NativeResidencyScheduler(Scheduler):
             executor.native_admission = self._native_admission
             self._native_admission.reconcile()
 
+    def _active_kv_bytes(self):
+        """KV bytes held by running requests; cached prefixes do not count."""
+        try:
+            pool = self.kv_cache_manager.coordinator.block_pool
+            total = int(getattr(pool, 'num_gpu_blocks', 0) or 0)
+            free = int(pool.get_num_free_blocks())
+            size = int(getattr(self.cache_config,
+                               'kv_cache_memory_bytes', 0) or 0)
+        except Exception:  # noqa: BLE001
+            return None
+        if total <= 0 or size <= 0:
+            return None
+        return max(0, total - free) * size // total
+
+    def _awake_budget_bytes(self):
+        """Safe KV ceiling while the peer is awake."""
+        try:
+            import torch
+            _free, total = (int(v) for v in torch.npu.mem_get_info())
+        except Exception:  # noqa: BLE001
+            return 0
+        non_kv = native_gate.non_kv_bytes()
+        if not non_kv:
+            return 0
+        return (total - int(non_kv)
+                - int(getattr(self, '_wake_reserve_bytes', 39 << 30))
+                - int(getattr(self, '_budget_margin_bytes', 2 << 30)))
+
+    def _preempt_over_water(self):
+        """Preempt the lowest-priority request when active KV nears the line."""
+        if os.getenv('KVCACHED_NATIVE_PREEMPT_OVERWATER', '0') != '1':
+            return
+        running = getattr(self, 'running', None)
+        if not running:
+            return
+        active = self._active_kv_bytes()
+        ceiling = self._awake_budget_bytes()
+        if active is None or ceiling <= 0:
+            return
+        try:
+            ratio = float(os.getenv('KVCACHED_NATIVE_PREEMPT_RATIO', '0.95'))
+        except ValueError:
+            ratio = 0.95
+        if active <= ceiling * ratio:
+            return
+        victim = running[-1]
+        try:
+            if not self._request_blocks_can_be_freed(victim):
+                return
+            running.pop()
+            self._preempt_request(
+                victim, time.time(),
+                drop_stale_output=getattr(self, 'requires_kv_delivery', False))
+            print('KVCACHED_PREEMPT ' + json.dumps(dict(
+                active_bytes=active, ceiling_bytes=ceiling,
+                request=str(victim.request_id)[:24])), flush=True)
+        except Exception as error:  # noqa: BLE001
+            running.append(victim)
+            print('KVCACHED_PREEMPT_FAILED ' + repr(error)[:120], flush=True)
+
     def _apply_dynamic_seq_limit(self):
         """Admit by KV budget instead of a fixed sequence count.
 
@@ -128,8 +213,32 @@ class NativeResidencyScheduler(Scheduler):
                       - self._budget_margin_bytes)
         limit = max(1, int(budget // self._seq_kv_bytes))
         limit = min(limit, self._configured_max_num_seqs)
-        if limit != self.max_num_running_reqs:
-            self.max_num_running_reqs = limit
+        # Admission valve on *active* KV only: blocks held by running
+        # requests. Cached prefix blocks sit in the free queue and never
+        # count, so a 32 GiB prefix cache cannot close the valve by itself.
+        # The ceiling is the VLM-awake safe budget (~19 GB), not the larger
+        # VLM-asleep ledger, so a wake can always be accommodated.
+        if os.getenv('KVCACHED_NATIVE_ADMIT_VALVE', '0') == '1':
+            try:
+                ratio = float(os.getenv(
+                    'KVCACHED_NATIVE_ADMIT_VALVE_RATIO', '0.85'))
+                wide = int(os.getenv('KVCACHED_NATIVE_ADMIT_CAP', '0'))
+            except ValueError:
+                ratio, wide = 0.85, 0
+            if wide > 0:
+                limit = min(wide, self._configured_max_num_seqs)
+            active = self._active_kv_bytes()
+            ceiling = self._awake_budget_bytes()
+            if active is not None and ceiling > 0                     and active >= ceiling * ratio:
+                limit = min(limit, max(1, len(getattr(self, 'running', ()))))
+        # vLLM keeps two caps: max_num_running_reqs is the model-runner slot
+        # count and must stay >= the live running set (the scheduler asserts it
+        # every step), while max_num_active_reqs gates admission of new
+        # requests. A shrinking budget may only stop new admissions.
+        self.max_num_running_reqs = self._configured_max_num_seqs
+        if limit != getattr(self, '_dynamic_active_limit', None):
+            self._dynamic_active_limit = limit
+            self.max_num_active_reqs = limit
             if self._dynamic_seq_logged != limit:
                 self._dynamic_seq_logged = limit
                 print('KVCACHED_DYNAMIC_SEQS ' + json.dumps(dict(
@@ -139,7 +248,14 @@ class NativeResidencyScheduler(Scheduler):
 
     def schedule(self, *args, **kwargs):
         if getattr(self, '_dynamic_seqs', False):
+            self._preempt_over_water()
             self._apply_dynamic_seq_limit()
+        if (getattr(self, '_restore_gate', False)
+                and self._native_admission is None):
+            self._restore_credit = None
+            self._restore_skipped = 0
+            self._restore_skipped_bytes = 0
+            self._relieve_before_restore()
         admission = self._native_admission
         denied_before = admission.denied_allocations if admission is not None else 0
         if admission is not None:
@@ -222,6 +338,11 @@ class NativeResidencyScheduler(Scheduler):
             self.kv_cache_manager.coordinator, output,
             epoch=self._kvcached_epoch, decode_group=get_group_id,
             hashes=hash_snapshot, skip_prefix=set(offloaded))
+        if getattr(self, '_restore_skipped', 0):
+            print('KVCACHED_NATIVE_RESTORE_GATE ' + json.dumps(dict(
+                skipped_prefixes=self._restore_skipped,
+                skipped_bytes=self._restore_skipped_bytes,
+                room_bytes=self._restore_credit)), flush=True)
         if (admission is not None and not output.total_num_scheduled_tokens
                 and admission.denied_allocations > denied_before):
             # The engine still processes cancellation/control between steps.
@@ -256,6 +377,33 @@ class NativeResidencyScheduler(Scheduler):
         except ValueError:
             return 64
 
+    def _shrink_mapped_target(self, shrink):
+        """Mapped-bytes ceiling implied by a shrink request.
+
+        A request may name the device-free bytes the peer needs instead of a
+        mapped ceiling: the controller knows how much room the restore wants,
+        not how this engine's pages are laid out. Releasing only the deficit
+        keeps the host round trip proportional to the actual shortfall.
+        """
+        try:
+            target = int(shrink.get('bytes') or 0)
+        except (TypeError, ValueError):
+            target = 0
+        try:
+            free_target = int(shrink.get('free_bytes') or 0)
+        except (TypeError, ValueError):
+            free_target = 0
+        if free_target <= 0:
+            return target
+        free_now = native_gate.device_free_bytes()
+        mapped = native_gate.mapped_bytes()
+        if free_now is None:
+            return target
+        deficit = free_target - int(free_now)
+        if deficit <= 0:
+            return mapped
+        return max(0, mapped - deficit)
+
     def _apply_shrink(self, shrink, limit):
         """Evict cold prefixes, retire their pages and answer the controller.
 
@@ -263,41 +411,49 @@ class NativeResidencyScheduler(Scheduler):
         a truthful mapped-bytes answer before the controller wakes it.
         """
         moved = 0
-        try:
-            target = int(shrink.get('bytes') or 0)
-        except (TypeError, ValueError):
-            target = 0
+        target = self._shrink_mapped_target(shrink)
+        evicted = []
+        reclaimed = 0
         if os.getenv('KVCACHED_NATIVE_HANDOFF_OFFLOAD') == '1':
-            # Preserve the evicted prefixes on host instead of recomputing
-            # them after the peer sleeps again. One selection may not reach
-            # the target (aliases, watchers, host budget), so keep going in
-            # bounded rounds.
+            # A host round trip only pays for prefixes that will be useful
+            # again (0.9 s/GB moved vs 1.75 s/GB recomputed). Drop the cold
+            # ones outright first; only the freshest are worth preserving.
             for _ in range(8):
                 if target > 0 and native_gate.mapped_bytes() <= target:
                     break
-                chunk = self._offload_cold_prefixes(limit)
+                chunk = self._evict_cold_prefixes(limit)
+                if not chunk:
+                    break
+                evicted += chunk
+                reclaimed += native_gate.reclaim_excluding(
+                    list(native_gate.offloaded_block_ids()) + evicted)
+            for _ in range(8):
+                if target > 0 and native_gate.mapped_bytes() <= target:
+                    break
+                chunk = self._offload_warm_prefixes(limit)
                 if chunk <= 0:
                     break
                 moved += chunk
-        evicted = []
-        reclaimed = 0
         if target > 0 and native_gate.mapped_bytes() > target:
             # Retire every page the engine does not own any more (evicted or
             # garbage pages still mapped from earlier steps), without pulling
             # the host-backed prefixes back.
-            reclaimed = native_gate.reclaim_excluding(
-                list(native_gate.offloaded_block_ids()))
+            reclaimed += native_gate.reclaim_excluding(
+                list(native_gate.offloaded_block_ids()) + evicted)
         if target > 0 and native_gate.mapped_bytes() > target:
-            # The host store could not take the rest: guarantee the wake room
-            # the way the old path did.
-            evicted = self._evict_cold_prefixes(limit)
-            reclaimed += native_gate.reclaim_excluding(evicted)
+            # Still short: evict more rather than leave the peer without room.
+            extra = self._evict_cold_prefixes(limit)
+            evicted += extra
+            reclaimed += native_gate.reclaim_excluding(
+                list(native_gate.offloaded_block_ids()) + evicted)
         mapped = native_gate.mapped_bytes()
-        native_gate.ack_shrink(shrink['generation'], mapped)
+        free = native_gate.device_free_bytes()
+        native_gate.ack_shrink(shrink['generation'], mapped, free)
         print('KVCACHED_NATIVE_SHRINK ' + json.dumps(dict(
             role=native_gate.role(), blocks=len(evicted),
             offload_bytes=moved, reclaimed_bytes=reclaimed,
-            mapped_bytes=mapped, generation=shrink['generation'])), flush=True)
+            mapped_bytes=mapped, free_bytes=free,
+            generation=shrink['generation'])), flush=True)
 
     def _shrink_blocks(self, shrink):
         """Cold blocks to evict so mapped bytes fall to the requested target.
@@ -323,10 +479,13 @@ class NativeResidencyScheduler(Scheduler):
         per_block = max(1, mapped // total)
         return max(1, (mapped - target) // per_block + 1)
 
-    def _select_cold_nodes(self, limit=None):
-        """Free prefix nodes that may leave the pool; nothing is evicted here.
+    def _select_cold_nodes(self, limit=None, warm=False):
+        """Evictable prefix nodes, coldest-first or freshest-first.
 
-        Only called at an empty scheduling point. Active blocks, reuse watchers
+        ``warm=False`` returns the least recently useful nodes: the right
+        victims for eviction. ``warm=True`` returns the freshest ones, which
+        are the only prefixes whose host round trip can pay for itself.
+        Only called at an empty scheduling point; active blocks, reuse watchers
         and hash aliases are never touched.
         """
         if limit is None:
@@ -352,7 +511,7 @@ class NativeResidencyScheduler(Scheduler):
         tracker = self._prefix_value
         now = time.monotonic()
         candidates = []
-        selected = set()
+        order = []
         by_id = {}
         offloaded = set(native_gate.offloaded_block_ids())
         for node in nodes:
@@ -363,8 +522,10 @@ class NativeResidencyScheduler(Scheduler):
                          or aliases.get(node.block_id))):
                 by_id[node.block_id] = node
                 if tracker is None:
-                    selected.add(node.block_id)
-                    if len(selected) >= limit:
+                    # Free-queue order is least-recent-first, so the tail is
+                    # the freshest half of the cache.
+                    order.append(node.block_id)
+                    if not warm and len(order) >= limit:
                         break
                 else:
                     # First sighting starts the idle clock; later hits reset it.
@@ -372,8 +533,18 @@ class NativeResidencyScheduler(Scheduler):
                     candidates.append((tracker.score(node.block_id, now),
                                        node.block_id))
         if tracker is not None:
-            selected = set(native_value.select_evictions(
-                candidates, limit, native_value.floor_blocks(), len(aliases)))
+            if warm:
+                chosen = native_value.select_preserved(candidates, limit)
+            else:
+                chosen = native_value.select_evictions(
+                    candidates, limit, native_value.floor_blocks(),
+                    # ``aliases`` is empty in this vLLM build, and a zero
+                    # cached-block count made the budget zero: the tracker
+                    # path then evicted nothing and every shrink was a no-op.
+                    max(len(aliases), len(by_id)))
+        else:
+            chosen = order[-limit:] if warm else order[:limit]
+        selected = set(chosen)
         return [by_id[block_id] for block_id in selected if block_id in by_id]
 
     def _evict_cold_prefixes(self, limit=None):
@@ -391,9 +562,13 @@ class NativeResidencyScheduler(Scheduler):
             self._prefix_value.forget(block_ids)
         return list(block_ids)
 
-    def _offload_cold_prefixes(self, limit=None):
-        """Move cold prefix pages to host; the blocks stay registered."""
-        nodes = self._select_cold_nodes(limit)
+    def _offload_warm_prefixes(self, limit=None):
+        """Move the freshest prefix pages to host; the blocks stay registered.
+
+        Only a prefix that will be useful again repays a host round trip; the
+        cold ones are evicted outright (see _evict_cold_prefixes).
+        """
+        nodes = self._select_cold_nodes(limit, warm=True)
         hashes = {}
         for node in nodes:
             block_hash = getattr(node, 'block_hash', None)
@@ -402,6 +577,69 @@ class NativeResidencyScheduler(Scheduler):
         if not hashes:
             return 0
         return native_gate.offload_blocks(hashes)
+
+    def _relieve_before_restore(self):
+        """Free idle prefixes before a lookup decides what can come back.
+
+        Eviction, not offload: the measured cost of a host round trip
+        (1.11 s/GB down + 1.11 s/GB up) is higher than recomputing the prefix
+        (1.75 s/GB at this model's prefill rate), and relief-selected blocks
+        are the coldest ones. The honest split in the C=12 run was 204 GB of
+        shrink offload against 129 GB of relief churn; the churn is what this
+        removes, while the shrink still preserves the prefixes worth keeping.
+        """
+        if not native_gate.installed():
+            return
+        now = time.monotonic()
+        if now - self._relief_last < self._relief_interval_s:
+            return
+        self._relief_last = now
+        try:
+            import torch
+            free, _total = torch.npu.mem_get_info()
+        except Exception:  # noqa: BLE001
+            return
+        if int(free) >= self._relief_free_bytes:
+            return
+        evicted = self._evict_cold_prefixes(self._relief_blocks)
+        if evicted:
+            print('KVCACHED_NATIVE_RELIEF ' + json.dumps(dict(
+                evicted_blocks=len(evicted), free_bytes=int(free),
+                host_bytes=native_gate.offload_status()['bytes'])), flush=True)
+
+    def _restore_room(self):
+        """Device bytes available for host-backed prefixes in this step."""
+        if self._restore_credit is None:
+            try:
+                import torch
+                free, _total = torch.npu.mem_get_info()
+            except Exception:  # noqa: BLE001
+                return None
+            self._restore_credit = max(0, int(free) - self._restore_reserve)
+        return self._restore_credit
+
+    def _admit_restore(self, blocks):
+        """Hit on a host-backed prefix only when it fits the device now."""
+        offloaded = set(native_gate.offloaded_block_ids())
+        if not offloaded:
+            return blocks
+        wanted = [block for block in blocks if block.block_id in offloaded]
+        if not wanted:
+            return blocks
+        room = self._restore_room()
+        if room is None:
+            return blocks
+        need = sum(native_gate.offloaded_bytes(block.block_id)
+                   for block in wanted)
+        if need <= room:
+            self._restore_credit = room - need
+            return blocks
+        # Recomputation is slower than a restore but bounded per step, and the
+        # host copy survives for a later hit. Refusing here is what keeps the
+        # engine alive when the peer is awake and the room is small.
+        self._restore_skipped += 1
+        self._restore_skipped_bytes += need
+        return None
 
     def _release_cold_prefix(self, limit=None):
         return len(self._evict_cold_prefixes(limit))

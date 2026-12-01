@@ -61,6 +61,16 @@ def pressure(threshold=None):
     return budget <= 0 or charged >= budget * threshold
 
 
+def budget_state():
+    """Sampled physical budget for the shared ledger, or an empty dict."""
+    if _arena is None:
+        return {}
+    try:
+        return dict(_arena.operations.physical_budget_state())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _instance_name():
     try:
         return str(_arena.instance_name)
@@ -186,11 +196,57 @@ def shrink_request(ttl_s=None):
         return None
 
 
-def ack_shrink(generation, mapped_bytes):
+def device_free_bytes():
+    """Device free memory at this instant, if the runtime can report it."""
     try:
-        _write_json(_shrink_path() + '.ack', dict(
-            ts=time.time(), role=role(), generation=int(generation),
-            mapped_bytes=int(mapped_bytes)))
+        import torch
+        free, _total = torch.npu.mem_get_info()
+        return int(free)
+    except Exception:
+        return None
+
+
+def shrink_hold(ttl_s=None):
+    """True between our shrink ACK and the controller clearing the request.
+
+    The ACK promises the peer room for its restore; the controller only opens
+    the wake window after it reads the ACK, so without this hold the pressure
+    engine resumes growing in between and takes the room back. The controller
+    deletes the request file once /wake_up returns, so the honest hold is
+    short; the TTL only bounds a crashed controller.
+    """
+    try:
+        if ttl_s is None:
+            ttl_s = float(os.getenv('KVCACHED_NATIVE_SHRINK_HOLD_TTL_S', '30'))
+        with open(_shrink_path(), encoding='utf-8') as handle:
+            payload = json.load(handle)
+        if payload.get('target') != role():
+            return False
+        if time.time() - float(payload.get('ts', 0)) > ttl_s:
+            return False
+        with open(_shrink_path() + '.ack', encoding='utf-8') as handle:
+            ack = json.load(handle)
+        return int(ack.get('generation', -1)) == int(payload.get('generation'))
+    except Exception:
+        return False
+
+
+def ack_shrink(generation, mapped_bytes, free_bytes=None):
+    """Answer a shrink request with the mapped bytes and the device free bytes.
+
+    The mapped figure is the shrink channel's old contract. The free figure is
+    what lets the controller decide whether the peer's restore actually fits:
+    a third tenant on a shared card moves device free without changing our
+    ledger.
+    """
+    try:
+        payload = dict(ts=time.time(), role=role(), generation=int(generation),
+                       mapped_bytes=int(mapped_bytes))
+        if free_bytes is None:
+            free_bytes = device_free_bytes()
+        if free_bytes is not None:
+            payload['free_bytes'] = int(free_bytes)
+        _write_json(_shrink_path() + '.ack', payload)
         return True
     except Exception:
         return False
@@ -335,6 +391,15 @@ def offloaded_block_ids():
     return tuple(_offload_blocks)
 
 
+def offloaded_bytes(block_id):
+    """Device bytes a host-backed block needs before it can be read again."""
+    entry = _offload_blocks.get(block_id)
+    if entry is None:
+        return 0
+    return sum(_offload_pages[pair][2] for pair in entry['pages']
+               if pair in _offload_pages)
+
+
 def offload_status():
     return {"blocks": len(_offload_blocks), "pages": len(_offload_pages),
             "bytes": _offload_bytes}
@@ -386,6 +451,11 @@ def offload_blocks(block_hashes, budget_bytes=None):
         return 0
     if budget_bytes is None:
         budget_bytes = _offload_budget()
+    # The per-call budget must be what is left of the host store, not the whole
+    # budget again: eight shrink rounds used to grow the store past its cap.
+    budget_bytes = max(0, int(budget_bytes) - _offload_bytes)
+    if budget_bytes <= 0:
+        return 0
     plan = {}
     selected = {}
     for block_id, block_hash in block_hashes.items():
@@ -425,6 +495,7 @@ def offload_blocks(block_hashes, budget_bytes=None):
 
 def restore_offloaded(block_hashes):
     """Restore blocks whose published hash still matches the stored prefix."""
+    global _offload_bytes
     if not _offload_blocks or not block_hashes:
         return 0
     restored = 0
@@ -452,6 +523,7 @@ def restore_offloaded(block_hashes):
             host, index, page_bytes = _offload_pages.pop((key, offset))
             _arena.raw[key][offset:offset + page_bytes].copy_(
                 host[index * page_bytes:(index + 1) * page_bytes])
+            _offload_bytes -= page_bytes
             restored += page_bytes
         drop_offloaded([block_id])
     if restored:

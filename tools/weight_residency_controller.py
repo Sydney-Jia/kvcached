@@ -31,32 +31,50 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class ShrinkChannel:
     """Ask an engine to release pages before the peer is woken."""
 
-    def __init__(self, directory, device_key, role, target_bytes, timeout_s):
+    def __init__(self, directory, device_key, role, target_bytes, timeout_s,
+                 free_target_bytes=0):
         digest = hashlib.sha1(device_key.encode()).hexdigest()[:12]
         self.path = os.path.join(directory,
                                  "kvcached-native-shrink-%s.json" % digest)
         self.role = role
         self.target_bytes = int(target_bytes)
         self.timeout_s = float(timeout_s)
+        # Device free bytes the peer needs. When set, the engine releases only
+        # the deficit instead of evicting down to a fixed mapped ceiling.
+        self.free_target_bytes = int(free_target_bytes)
 
     def request(self, generation):
         payload = dict(ts=time.time(), target=self.role,
                        bytes=self.target_bytes, generation=int(generation))
+        if self.free_target_bytes > 0:
+            payload["free_bytes"] = self.free_target_bytes
         temporary = self.path + ".tmp"
         with open(temporary, "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
         os.replace(temporary, self.path)
 
+    def _read(self, generation):
+        try:
+            with open(self.path + ".ack", encoding="utf-8") as handle:
+                ack = json.load(handle)
+        except Exception:
+            return None
+        if int(ack.get("generation", -1)) != int(generation):
+            return None
+        free = ack.get("free_bytes")
+        return dict(mapped_bytes=int(ack.get("mapped_bytes", 0)),
+                    free_bytes=None if free is None else int(free))
+
+    def poll(self, generation):
+        """Non-blocking read of the answer for this generation."""
+        return self._read(generation)
+
     def wait(self, generation):
         deadline = time.monotonic() + self.timeout_s
         while time.monotonic() < deadline:
-            try:
-                with open(self.path + ".ack", encoding="utf-8") as handle:
-                    ack = json.load(handle)
-                if int(ack.get("generation", -1)) == int(generation):
-                    return int(ack.get("mapped_bytes", 0))
-            except Exception:
-                pass
+            ack = self._read(generation)
+            if ack is not None:
+                return ack
             time.sleep(0.1)
         return None
 
@@ -196,15 +214,56 @@ class Engine:
 
 class Controller:
     def __init__(self, engines, pressure_from, grace_s, hold_s, kv_threshold,
-                 dry_run=False, shrink=None, wake=None):
+                 dry_run=False, shrink=None, wake=None, wake_need_bytes=0,
+                 wake_retry_s=300.0, wake_wait_s=120.0, wake_defer_s=None):
         self.engines = {engine.name: engine for engine in engines}
         self.pressure_from = pressure_from
         self.grace_s = grace_s
         self.hold_s = hold_s
+        # Adaptive hold: a sleep undone within hold_dense means the peer is in
+        # a busy period, so double the hold (capped); two consecutive long
+        # sleeps decay it back toward the floor.
+        self.adaptive_hold = os.getenv('KVCACHED_ADAPTIVE_HOLD') == '1'
+        try:
+            self.hold_min = float(os.getenv('KVCACHED_HOLD_MIN_S', '3'))
+            self.hold_max = float(os.getenv('KVCACHED_HOLD_MAX_S', '20'))
+            self.hold_dense = float(os.getenv('KVCACHED_HOLD_DENSE_S', '10'))
+            self.hold_sparse = float(os.getenv('KVCACHED_HOLD_SPARSE_S', '60'))
+        except ValueError:
+            self.adaptive_hold = False
+            self.hold_min = self.hold_max = 3.0
+            self.hold_dense = self.hold_sparse = 0.0
+        self.hold_by_target = {
+            name: (self.hold_min if self.adaptive_hold else hold_s)
+            for name in self.engines}
+        self.last_sleep = {}
+        self.sparse_streak = {}
         self.kv_threshold = kv_threshold
         self.dry_run = dry_run
         self.shrink = shrink
         self.wake = wake
+        # Device free bytes the sleeping peer needs to restore. Zero disables
+        # the check; the ACK's free figure is always logged either way.
+        self.wake_need_bytes = int(wake_need_bytes)
+        # How long a shrink generation may stay unanswered before the hint is
+        # abandoned. The peer stays asleep; a request is safer to fail than an
+        # engine is to kill with an OOM during restore.
+        self.wake_retry_s = float(wake_retry_s)
+        # How long a client hint may wait for its peer to be awake. The media
+        # request is already in flight, so failing fast just strands it.
+        self.wake_wait_s = float(wake_wait_s)
+        self.pending = {}        # target -> shrink generation
+        self.pending_since = {}  # target -> monotonic start
+        self._waking = set()     # targets with a wake flow in flight
+        self.defer_until = {}    # target -> monotonic backoff after a deferral
+        if wake_defer_s is None:
+            try:
+                self.wake_defer_s = float(os.getenv(
+                    'KVCACHED_WAKE_DEFER_S', '5'))
+            except ValueError:
+                self.wake_defer_s = 5.0
+        else:
+            self.wake_defer_s = float(wake_defer_s)
         self.lock = threading.Lock()
         self.last_use = {name: time.monotonic() for name in self.engines}
         self.hold_until = {name: 0.0 for name in self.engines}
@@ -226,11 +285,31 @@ class Controller:
             self.log("nudge-failed", engine=engine.name,
                      error=repr(error)[:160])
 
-    def hint(self, target):
+    def hint(self, target, timeout_s=None):
+        """Wake a sleeping peer before the request that needs it arrives.
+
+        The client has already sent (or is about to send) its request, so a
+        slow shrink must not become a 400: keep retrying until the peer is
+        awake or the wait budget runs out.
+        """
         engine = self.engines.get(target)
         if engine is None or not engine.sleepable:
             self.log("hint-ignored", target=target)
             return False
+        deadline = time.monotonic() + (self.wake_wait_s if timeout_s is None
+                                       else timeout_s)
+        while True:
+            result = self._hint_once(target)
+            if result is not None:
+                return result
+            if time.monotonic() >= deadline:
+                self.log("wake-timeout", target=target)
+                return False
+            time.sleep(0.2)
+
+    def _hint_once(self, target):
+        """One wake attempt: True awake, False gave up, None retry later."""
+        engine = self.engines[target]
         with self.lock:
             now = time.monotonic()
             self.last_use[target] = now
@@ -242,59 +321,203 @@ class Controller:
                 except Exception:  # noqa: BLE001
                     sleeping = False
             if sleeping:
-                generation = None
-                if self.shrink is not None and not self.dry_run:
-                    # The peer's weights need room; ask the pressure engine to
-                    # release before waking it.
+                # A deferred hint is retried by the tick loop, which reads this
+                # flag to decide whether the peer is still asleep.
+                self.sleeping[target] = True
+                if time.monotonic() < self.defer_until.get(target, 0.0):
+                    return None
+            else:
+                self.defer_until.pop(target, None)
+                # Hold from the moment the engine is actually awake: a slow
+                # shrink or restore must not eat the window that protects the
+                # request the hint was sent for.
+                self.hold_until[target] = (
+                    time.monotonic() + self._hold_for(target))
+                return True
+            if target in self._waking:
+                return None
+            self._waking.add(target)
+        try:
+            return self._wake_locked(target, engine)
+        finally:
+            with self.lock:
+                self._waking.discard(target)
+
+    def _hold_for(self, target):
+        return self.hold_by_target.get(target, self.hold_s)
+
+    def _adapt_hold(self, target):
+        if not self.adaptive_hold:
+            return
+        now = time.monotonic()
+        slept = now - self.last_sleep.get(target, now)
+        current = self.hold_by_target.get(target, self.hold_min)
+        if slept < self.hold_dense:
+            self.hold_by_target[target] = min(self.hold_max, current * 2)
+            self.sparse_streak[target] = 0
+        elif slept > self.hold_sparse:
+            streak = self.sparse_streak.get(target, 0) + 1
+            self.sparse_streak[target] = streak
+            if streak >= 2:
+                self.hold_by_target[target] = max(self.hold_min,
+                                                  current / 2)
+                self.sparse_streak[target] = 0
+        self.log('hold-adaptive', target=target, slept_s=round(slept, 1),
+                 hold_s=round(self.hold_by_target[target], 1))
+
+    def _wake_locked(self, target, engine):
+        """Shrink, gate, restore; the caller owns the per-target wake slot."""
+        generation = None
+        if self.shrink is not None and not self.dry_run:
+            # The peer's weights need room; ask the pressure engine to release
+            # before waking it. A generation stays pending until it is
+            # answered: resending would restart the (multi-second) offload the
+            # engine is already doing.
+            with self.lock:
+                generation = self.pending.get(target)
+                fresh = generation is None
+                if fresh:
                     generation = int(time.time() * 1000)
-                    try:
-                        self.shrink.request(generation)
-                        pressure = self.engines.get(self.pressure_from)
-                        if pressure is not None:
-                            # An idle vLLM blocks on its input queue, so the
-                            # request file would sit unread until the next
-                            # step; nudge it off the hot path.
-                            threading.Thread(
-                                target=self._nudge, args=(pressure,),
-                                name="handoff-nudge", daemon=True).start()
-                        mapped = self.shrink.wait(generation)
-                    except Exception as error:  # noqa: BLE001
-                        mapped = None
-                        self.log("shrink-failed", error=repr(error)[:160])
-                    self.log("shrink", target=target, generation=generation,
-                             mapped_bytes=mapped,
-                             target_bytes=self.shrink.target_bytes)
-                if self.dry_run:
-                    self.log("wake-dry-run", target=target)
-                else:
-                    # The ACK promised the peer room; keep the pressure engine
-                    # from growing into it while the weights are restored.
-                    if self.wake is not None:
-                        try:
-                            self.wake.begin()
-                        except Exception as error:  # noqa: BLE001
-                            self.log("wake-window-failed",
-                                     error=repr(error)[:160])
-                    try:
-                        seconds, _ = engine.post("/wake_up")
-                        self.log("wake", target=target, seconds=seconds)
-                    except Exception as error:  # noqa: BLE001
-                        self.log("wake-failed", target=target,
-                                 error=repr(error)[:160])
-                        return False
-                    finally:
-                        if self.wake is not None:
-                            self.wake.end()
+                    self.pending[target] = generation
+                    self.pending_since[target] = time.monotonic()
+            try:
+                if fresh:
+                    self.shrink.request(generation)
+                    pressure = self.engines.get(self.pressure_from)
+                    if pressure is not None:
+                        # An idle vLLM blocks on its input queue, so the request
+                        # file would sit unread until the next step; nudge it
+                        # off the hot path.
+                        threading.Thread(
+                            target=self._nudge, args=(pressure,),
+                            name="handoff-nudge", daemon=True).start()
+                ack = self.shrink.poll(generation)
+                if ack is None:
+                    ack = self.shrink.wait(generation)
+            except Exception as error:  # noqa: BLE001
+                with self.lock:
+                    self.pending.pop(target, None)
+                    self.pending_since.pop(target, None)
+                self.log("shrink-failed", error=repr(error)[:160])
+                return False
+            if ack is None:
+                # Waking without the ACK is how a sleeping engine died with
+                # 207001: the pressure engine still held its pages when the
+                # restore started. Keep the generation pending and retry.
+                self.log("shrink-pending", target=target,
+                         generation=generation)
+                return None
+            free = ack["free_bytes"]
+            if (self.wake_need_bytes > 0 and free is not None
+                    and free < self.wake_need_bytes):
+                # The ACK is honest but the device cannot hold the peer: a
+                # waking engine would die with 207001. Drop this generation so
+                # the next attempt asks for a fresh shrink, and wait out the
+                # backoff instead of hammering the offload path.
+                self.log("wake-deferred", target=target,
+                         generation=generation, free_bytes=free,
+                         need_bytes=self.wake_need_bytes,
+                         mapped_bytes=ack["mapped_bytes"])
+                with self.lock:
+                    self.pending.pop(target, None)
+                    self.pending_since.pop(target, None)
+                    self.defer_until[target] = (time.monotonic()
+                                                + self.wake_defer_s)
                 if generation is not None:
                     self.shrink.clear(generation)
-                self.sleeping[target] = False
-            # Hold from the moment the engine is actually awake: a slow shrink
-            # or restore must not eat the window that protects the request the
-            # hint was sent for (media encoding can take seconds to arrive).
-            self.hold_until[target] = time.monotonic() + self.hold_s
+                return None
+            self.log("shrink", target=target, generation=generation,
+                     mapped_bytes=ack["mapped_bytes"], free_bytes=free,
+                     target_bytes=self.shrink.target_bytes)
+            with self.lock:
+                self.pending.pop(target, None)
+                self.pending_since.pop(target, None)
+        if self.dry_run:
+            self.log("wake-dry-run", target=target)
+        else:
+            # The ACK promised the peer room; keep the pressure engine from
+            # growing into it while the weights are restored.
+            if self.wake is not None:
+                try:
+                    self.wake.begin()
+                except Exception as error:  # noqa: BLE001
+                    self.log("wake-window-failed", error=repr(error)[:160])
+            try:
+                seconds, _ = engine.post("/wake_up")
+                self.log("wake", target=target, seconds=seconds)
+            except Exception as error:  # noqa: BLE001
+                with self.lock:
+                    self.pending.pop(target, None)
+                    self.pending_since.pop(target, None)
+                if generation is not None:
+                    # Release the pressure engine's shrink hold: the peer is
+                    # not waking, so there is no room to protect.
+                    self.shrink.clear(generation)
+                self.log("wake-failed", target=target,
+                         error=repr(error)[:160])
+                return False
+            finally:
+                if self.wake is not None:
+                    # Async wakes return before the H2D copies finish; closing
+                    # the window immediately lets the peer grow back into the
+                    # room the restore still needs.
+                    try:
+                        linger = float(os.getenv(
+                            'KVCACHED_WAKE_END_LINGER_S', '0'))
+                    except ValueError:
+                        linger = 0.0
+                    if linger > 0:
+                        time.sleep(linger)
+                    self.wake.end()
+        if generation is not None:
+            self.shrink.clear(generation)
+        with self.lock:
+            self.sleeping[target] = False
+            self.defer_until.pop(target, None)
+            self.hold_until[target] = (
+                time.monotonic() + self._hold_for(target))
+        self._adapt_hold(target)
         return True
 
+    def _retry_pending(self):
+        """Finish a hint whose shrink ACK had not arrived yet.
+
+        Only called when the ACK is present or the wait has to be abandoned,
+        so the tick loop never blocks on a multi-second offload.
+        """
+        now = time.monotonic()
+        for target in list(self.pending):
+            generation = self.pending.get(target)
+            if generation is None:
+                continue
+            if not self.sleeping.get(target):
+                self.pending.pop(target, None)
+                self.pending_since.pop(target, None)
+                continue
+            ack = None
+            if self.shrink is not None:
+                try:
+                    ack = self.shrink.poll(generation)
+                except Exception:  # noqa: BLE001
+                    ack = None
+            if ack is not None:
+                try:
+                    # One attempt only: the tick loop must not block on the
+                    # restore, which the HTTP hint path would.
+                    self._hint_once(target)
+                except Exception as error:  # noqa: BLE001
+                    self.log("wake-retry-failed", target=target,
+                             error=repr(error)[:160])
+                continue
+            since = self.pending_since.get(target, now)
+            if now - since > self.wake_retry_s:
+                self.pending.pop(target, None)
+                self.pending_since.pop(target, None)
+                self.log("wake-abandoned", target=target,
+                         generation=generation, waited_s=round(now - since, 1))
+
     def tick(self):
+        self._retry_pending()
         try:
             metrics = self.engines[self.pressure_from].metrics()
         except Exception as error:  # noqa: BLE001
@@ -342,7 +565,7 @@ class Controller:
                 continue
             if not should_sleep(now=now, last_use=last_use,
                                 hold_until=hold_until, grace_s=self.grace_s,
-                                hold_s=self.hold_s,
+                                hold_s=self._hold_for(name),
                                 running=running,
                                 kv_usage=kv_usage,
                                 kv_threshold=self.kv_threshold,
@@ -361,6 +584,7 @@ class Controller:
                          capacity_waiting=capacity_waiting)
                 with self.lock:
                     self.sleeping[name] = True
+                    self.last_sleep[name] = time.monotonic()
             except Exception as error:  # noqa: BLE001
                 self.log("sleep-failed", target=name,
                          error=repr(error)[:160])
@@ -431,6 +655,18 @@ def main():
     parser.add_argument("--shrink-target-bytes", type=int,
                         default=12 * 1024**3)
     parser.add_argument("--shrink-timeout-s", type=float, default=5.0)
+    parser.add_argument("--wake-need-bytes", type=int, default=0,
+                        help="device free bytes the sleeping peer needs; "
+                             "0 disables the check (the ACK figure is logged)")
+    parser.add_argument("--wake-retry-s", type=float, default=300.0,
+                        help="how long a hint waits for an unanswered shrink "
+                             "before it is abandoned")
+    parser.add_argument("--wake-wait-s", type=float, default=120.0,
+                        help="how long an API hint blocks until the peer is "
+                             "awake (the request is already in flight)")
+    parser.add_argument("--wake-defer-s", type=float, default=None,
+                        help="backoff after a wake is deferred for lack of "
+                             "device room (default 5 s)")
     parser.add_argument("--wake-window-s", type=float, default=60.0,
                         help="how long growth pauses while the peer wakes")
     args = parser.parse_args()
@@ -455,14 +691,19 @@ def main():
     if args.shrink_role and args.device_key:
         shrink = ShrinkChannel(args.handoff_dir, args.device_key,
                                args.shrink_role, args.shrink_target_bytes,
-                               args.shrink_timeout_s)
+                               args.shrink_timeout_s,
+                               free_target_bytes=args.wake_need_bytes)
         wake = WakeWindow(args.handoff_dir, args.device_key,
                           args.wake_window_s)
     elif args.shrink_role and not args.device_key:
         raise SystemExit("shrink-role requires --device-key")
     controller = Controller(engines, pressure_from, args.grace_s, args.hold_s,
                             args.kv_threshold, dry_run=args.dry_run,
-                            shrink=shrink, wake=wake)
+                            shrink=shrink, wake=wake,
+                            wake_need_bytes=args.wake_need_bytes,
+                            wake_retry_s=args.wake_retry_s,
+                            wake_wait_s=args.wake_wait_s,
+                            wake_defer_s=args.wake_defer_s)
     host, _, port = args.listen.partition(":")
     server = ThreadingHTTPServer((host or "127.0.0.1", int(port)),
                                  make_handler(controller))

@@ -190,6 +190,19 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(gate.request_shrink("llm", 1024, 12))
         self.assertEqual(gate.shrink_request()["generation"], 12)
 
+    def test_shrink_hold_spans_the_ack_until_the_request_is_cleared(self):
+        # The controller opens its wake window only after it reads the ACK, so
+        # the pressure engine must hold the line in between.
+        os.environ["KVCACHED_NATIVE_ROLE"] = "llm"
+        self.install("llm")
+        self.assertFalse(gate.shrink_hold())
+        self.assertTrue(gate.request_shrink("llm", 1024, 21))
+        self.assertFalse(gate.shrink_hold())     # request not answered yet
+        gate.ack_shrink(21, 512, free_bytes=1)
+        self.assertTrue(gate.shrink_hold())
+        os.unlink(gate.shrink_path())            # cleared after the wake
+        self.assertFalse(gate.shrink_hold())
+
     def test_wake_window_marks_growth_pause_and_expires(self):
         self.install("engine-a")
         self.assertFalse(gate.wake_in_progress())
@@ -248,6 +261,28 @@ class ScheduleTests(unittest.TestCase):
     def run_schedule(self, value, tokens):
         output = NS(total_num_scheduled_tokens=tokens)
         return value.schedule(output)
+
+    def test_free_target_releases_only_the_deficit(self):
+        # The controller names the room the peer needs; the engine converts it
+        # to a mapped ceiling at the current device free.
+        original_mapped = gate.mapped_bytes
+        original_free = gate.device_free_bytes
+        try:
+            gate.mapped_bytes = lambda: 10_000
+            gate.device_free_bytes = lambda: 2_000
+            value = object.__new__(Scheduler)
+            self.assertEqual(
+                value._shrink_mapped_target({'bytes': 4, 'free_bytes': 5_000}),
+                7_000)
+            # Already enough room: nothing needs to be released.
+            self.assertEqual(
+                value._shrink_mapped_target({'bytes': 4, 'free_bytes': 1_000}),
+                10_000)
+            # Without a free target the mapped ceiling is used unchanged.
+            self.assertEqual(value._shrink_mapped_target({'bytes': 4}), 4)
+        finally:
+            gate.mapped_bytes = original_mapped
+            gate.device_free_bytes = original_free
 
     def test_idle_without_pressure_neither_evicts_nor_retires(self):
         rpc = Rpc(False)
