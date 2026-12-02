@@ -401,5 +401,50 @@ class ScheduleTests(unittest.TestCase):
             gate.clear()
 
 
+class OffloadSafetyTests(unittest.TestCase):
+    """An unknown live-page map must refuse the offload, not ignore it."""
+
+    def setUp(self):
+        gate._offload_pages.clear()
+        gate._offload_blocks.clear()
+        gate._offload_bytes = 0
+
+    def tearDown(self):
+        self.setUp()
+        gate.clear()
+
+    def test_offload_refuses_when_the_protection_map_is_unknown(self):
+        class Layout:
+            groups = [0]
+
+            def pages_for(self, pairs):
+                return {"0": {0}}
+
+        class Owners:
+            layout = Layout()
+
+            def required_pages(self):
+                return {"0": frozenset({0})}
+
+            def required_pages_excluding(self, pairs):
+                raise RuntimeError("owner table unavailable")
+
+        class Arena:
+            def __init__(self):
+                self.offloads = []
+
+            def offload_pages(self, pages=None, budget_bytes=None):
+                self.offloads.append((pages, budget_bytes))
+                return {}
+
+        arena = Arena()
+        gate.install(arena, Owners())
+        self.assertEqual(gate.offload_blocks({7: "h7"}), 0)
+        # Nothing was copied or unmapped: fail closed on data correctness.
+        self.assertEqual(arena.offloads, [])
+        self.assertEqual(gate.offload_status(),
+                         {"blocks": 0, "pages": 0, "bytes": 0})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -469,8 +469,13 @@ def offload_blocks(block_hashes, budget_bytes=None):
         excluded = [(group, block) for group in layout.groups
                     for block in block_hashes]
         protected = _owners.required_pages_excluding(excluded)
-    except Exception:  # noqa: BLE001
-        protected = {}
+    except Exception as error:  # noqa: BLE001
+        # Fail closed: an unknown protection set is not an empty one. Moving
+        # the pages now could unmap a page a live request still reads, so skip
+        # this round and let the caller retry or evict instead.
+        print('KVCACHED_KV_OFFLOAD_SKIP ' + json.dumps(dict(
+            reason='protection-unknown', error=repr(error)[:120])), flush=True)
+        return 0
     plan = {}
     selected = {}
     for block_id, block_hash in block_hashes.items():

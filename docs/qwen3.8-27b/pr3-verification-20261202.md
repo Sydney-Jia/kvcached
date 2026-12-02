@@ -9,7 +9,7 @@ Scope: shared-page retirement, partial-snapshot restore and tail-page chunks
 PYTHONPATH=. /opt/a5-python/bin/python -m pytest -q \
   tests/test_residency_contract.py tests/test_native_gate.py \
   tests/test_native_storage_offload.py
-34 passed
+35 passed
 ```
 
 ## Hardware acceptance: `tests/ascend/pr3_pages_accept.py`
@@ -29,6 +29,10 @@ ASCEND_RT_VISIBLE_DEVICES=<n> /opt/a5-python/bin/python \
 
 All three PASS; the shared case is the regression the page-level subtraction
 used to fail (block 5's page would have been unmapped).
+
+`offload_blocks()` also fails closed: if the live-page protection set cannot
+be computed, it copies nothing this round (`KVCACHED_KV_OFFLOAD_SKIP
+reason=protection-unknown`) instead of treating the pages as unprotected.
 
 ## Dual-engine deterministic run
 
