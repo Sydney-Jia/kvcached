@@ -321,18 +321,17 @@ def reclaim_excluding(block_ids):
     """Retire pages of the given blocks now, at an empty scheduling point.
 
     The scheduler evicted the blocks; their pages are still owners until the
-    next snapshot, so subtract them explicitly and run one transition.
+    next snapshot, so exclude them explicitly and run one transition. The
+    exclusion happens on logical owners, never on physical pages: a page that
+    a live block shares with an evicted one must stay mapped.
     """
     if _arena is None or _owners is None or not block_ids:
         return 0
     try:
         layout = _owners.layout
         pairs = [(group, block) for group in layout.groups for block in block_ids]
-        dropped = layout.pages_for(pairs)
-        required = _owners.required_pages()
-        adjusted = {key: set(required[key]) - set(dropped.get(key, ()))
-                    for key in required}
-        return int(_arena.transition(adjusted)['reclaimed_bytes'])
+        required = _owners.required_pages_excluding(pairs)
+        return int(_arena.transition(required)['reclaimed_bytes'])
     except Exception as error:
         print('KVCACHED_NATIVE_SHRINK_FAILED ' + repr(error)[:160], flush=True)
         return 0
@@ -382,9 +381,13 @@ def non_kv_bytes():
     return _non_kv_bytes
 
 
-_offload_pages = {}    # (storage key, page offset) -> (flat host buffer, index, page_bytes)
+# (storage key, page offset) -> (packed host buffer, host offset, length)
+# Buffers are packed by actual chunk length: the last page of an allocation
+# may be shorter than the page granularity.
+_offload_pages = {}
 _offload_blocks = {}   # block id -> {"hash": block hash, "pages": [(key, offset), ...]}
 _offload_bytes = 0
+_restore_failures = {}  # block id -> consecutive ensure() failures
 
 
 def offloaded_block_ids():
@@ -429,6 +432,7 @@ def drop_offloaded(block_ids):
     dropped = 0
     for block_id in block_ids:
         entry = _offload_blocks.pop(block_id, None)
+        _restore_failures.pop(block_id, None)
         if entry is None:
             continue
         for key, offset in entry['pages']:
@@ -456,6 +460,17 @@ def offload_blocks(block_hashes, budget_bytes=None):
     budget_bytes = max(0, int(budget_bytes) - _offload_bytes)
     if budget_bytes <= 0:
         return 0
+    # Pages another live block still needs must stay resident: offloading and
+    # unmapping a page that a live block shares would lose that block's KV.
+    # The page cannot be split, so a block whose pages touch live pages is
+    # skipped whole.
+    try:
+        layout = _owners.layout
+        excluded = [(group, block) for group in layout.groups
+                    for block in block_hashes]
+        protected = _owners.required_pages_excluding(excluded)
+    except Exception:  # noqa: BLE001
+        protected = {}
     plan = {}
     selected = {}
     for block_id, block_hash in block_hashes.items():
@@ -468,6 +483,10 @@ def offload_blocks(block_hashes, budget_bytes=None):
                     pairs.add((key, offset))
         if not pairs:
             continue
+        if any(offset in protected.get(key, ()) for key, offset in pairs):
+            print('KVCACHED_KV_OFFLOAD_SKIP ' + json.dumps(dict(
+                block=block_id, reason='co-located-with-live')), flush=True)
+            continue
         plan[block_id] = (block_hash, pairs)
         for key, offset in pairs:
             selected.setdefault(key, set()).add(offset)
@@ -477,11 +496,10 @@ def offload_blocks(block_hashes, budget_bytes=None):
     if saved is None:
         return 0
     moved = 0
-    for key, (ordered, host) in saved.items():
-        page_bytes = _arena.residency.storages[key].page_bytes
-        for index, offset in enumerate(ordered):
-            _offload_pages[(key, offset)] = (host, index, page_bytes)
-            moved += page_bytes
+    for key, (records, host) in saved.items():
+        for offset, host_offset, chunk in records:
+            _offload_pages[(key, offset)] = (host, host_offset, chunk)
+            moved += chunk
     for block_id, (block_hash, pairs) in plan.items():
         kept = [pair for pair in pairs if pair in _offload_pages]
         if kept:
@@ -510,21 +528,36 @@ def restore_offloaded(block_hashes):
         if not pairs:
             drop_offloaded([block_id])
             continue
-        wanted = {}
+        # A block can be backed in only some storages. The residency contract
+        # validates the whole key set, so absent storages are sent empty and
+        # simply map nothing.
+        wanted = {key: set() for key in _arena.residency.storages}
         for key, offset in pairs:
-            wanted.setdefault(key, set()).add(offset)
+            wanted[key].add(offset)
         try:
             _arena.ensure(wanted)
         except Exception as error:  # noqa: BLE001
-            print('KVCACHED_KV_RESTORE_FAILED ' + repr(error)[:160], flush=True)
-            drop_offloaded([block_id])
+            # Capacity and validation failures are transient: keep the host
+            # copy so a later step retries. Dropping it here lost the prefix
+            # and made the block read back as zeros.
+            attempt = _restore_failures.get(block_id, 0) + 1
+            _restore_failures[block_id] = attempt
+            print('KVCACHED_KV_RESTORE_FAILED ' + json.dumps(dict(
+                block=block_id, attempt=attempt,
+                error=repr(error)[:120])), flush=True)
             continue
         for key, offset in pairs:
-            host, index, page_bytes = _offload_pages.pop((key, offset))
-            _arena.raw[key][offset:offset + page_bytes].copy_(
-                host[index * page_bytes:(index + 1) * page_bytes])
-            _offload_bytes -= page_bytes
-            restored += page_bytes
+            entry = _offload_pages.get((key, offset))
+            if entry is None:
+                continue
+            host, host_offset, chunk = entry
+            _arena.raw[key][offset:offset + chunk].copy_(
+                host[host_offset:host_offset + chunk])
+        for key, offset in pairs:
+            entry = _offload_pages.pop((key, offset), None)
+            if entry is not None:
+                _offload_bytes -= entry[2]
+                restored += entry[2]
         drop_offloaded([block_id])
     if restored:
         print('KVCACHED_KV_RESTORE_HOST ' + json.dumps(dict(

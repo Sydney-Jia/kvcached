@@ -214,7 +214,7 @@ class HandoffTests(unittest.TestCase):
         time.sleep(0.02)
         self.assertFalse(gate.wake_in_progress())
 
-    def test_reclaim_excluding_drops_the_evicted_blocks(self):
+    def test_reclaim_excluding_asks_the_owners_not_the_pages(self):
         class Layout:
             groups = [0]
 
@@ -223,14 +223,81 @@ class HandoffTests(unittest.TestCase):
 
         class Owners:
             layout = Layout()
+            asked = None
 
             def required_pages(self):
-                return {"0": frozenset({0, 1})}
+                raise AssertionError("page-level subtraction must not run")
+
+            def required_pages_excluding(self, pairs):
+                Owners.asked = tuple(pairs)
+                # A live block shares page 0 with the evicted one.
+                return {"0": frozenset({0})}
 
         arena = FakeArena()
         gate.install(arena, Owners())
         self.assertEqual(gate.reclaim_excluding([3]), 48)
-        self.assertEqual(arena.transitions[-1], {"0": {1}})
+        self.assertEqual(Owners.asked, ((0, 3),))
+        self.assertEqual(arena.transitions[-1], {"0": {0}})
+
+    def test_restore_failure_keeps_the_host_copy(self):
+        class Residency:
+            storages = {"a": NS(page_bytes=4), "b": NS(page_bytes=4)}
+
+        class Arena:
+            residency = Residency()
+
+            def ensure(self, wanted):
+                raise ValueError("A complete storage-page snapshot is required")
+
+        arena = Arena()
+        gate.install(arena, NS(layout=NS(groups=[0]),
+                               required_pages=lambda: {"a": set(), "b": set()}))
+        gate._offload_blocks[7] = {"hash": "h7", "pages": [("a", 0)]}
+        gate._offload_pages[("a", 0)] = (b"host", 0, 4)
+        gate._offload_bytes = 4
+        self.assertEqual(gate.restore_offloaded({7: "h7"}), 0)
+        self.assertIn(("a", 0), gate._offload_pages)
+        self.assertIn(7, gate._offload_blocks)
+        self.assertEqual(gate._restore_failures.get(7), 1)
+
+    def test_restore_sends_every_storage_and_copies_the_chunk(self):
+        copied = []
+
+        class Slice:
+            def __init__(self, span):
+                self.span = span
+
+            def copy_(self, source):
+                copied.append((self.span, source))
+
+        class Tensor:
+            def __getitem__(self, span):
+                return Slice(span)
+
+        class Residency:
+            storages = {"a": NS(page_bytes=4), "b": NS(page_bytes=4)}
+
+        class Arena:
+            residency = Residency()
+            raw = {"a": Tensor()}
+            seen = None
+
+            def ensure(self, wanted):
+                Arena.seen = {key: set(pages) for key, pages in wanted.items()}
+                return 4
+
+        arena = Arena()
+        gate.install(arena, NS(layout=NS(groups=[0]),
+                               required_pages=lambda: {"a": set(), "b": set()}))
+        gate._offload_blocks[7] = {"hash": "h7", "pages": [("a", 4)]}
+        gate._offload_pages[("a", 4)] = (b"hostchunk", 2, 3)
+        gate._offload_bytes = 3
+        self.assertEqual(gate.restore_offloaded({7: "h7"}), 3)
+        self.assertEqual(Arena.seen, {"a": {4}, "b": set()})
+        self.assertEqual(copied[0][0], slice(4, 7))
+        self.assertEqual(copied[0][1], b"stc")
+        self.assertNotIn(7, gate._offload_blocks)
+        self.assertEqual(gate._offload_bytes, 0)
 
     def test_expired_request_is_ignored(self):
         self.install("engine-a")

@@ -455,42 +455,57 @@ class NativeStorageArena:
         """
         with self._lock:
             source = self.residency.mapped if pages is None else pages
-            selected = {}
+            # Plan by the bytes actually backed by the tensor. The last page of
+            # an allocation need not be full: page_bytes is a VMM granularity,
+            # not the tensor length.
+            plan = {}
             total = 0
             for key, page_set in source.items():
                 tensor = self.raw.get(key)
                 storage = self.residency.storages.get(key)
                 if tensor is None or storage is None:
                     continue
+                limit = int(tensor.numel()) * int(tensor.element_size())
                 wanted = set(page_set) & set(self.residency.mapped.get(key, ()))
-                if not wanted:
+                chunks = []
+                for offset in sorted(wanted):
+                    chunk = min(int(storage.page_bytes), limit - offset)
+                    if chunk <= 0:
+                        continue
+                    chunks.append((offset, chunk))
+                if not chunks:
                     continue
-                size = len(wanted) * storage.page_bytes
+                size = sum(chunk for _offset, chunk in chunks)
                 if budget_bytes is not None and total + size > budget_bytes:
                     print('KVCACHED_KV_OFFLOAD_BUDGET ' + json.dumps(dict(
                         requested=total + size, budget=int(budget_bytes))),
                         flush=True)
                     return None
-                selected[key] = wanted
+                plan[key] = chunks
                 total += size
+            # Host buffers are packed by actual chunk length and each page
+            # records its host offset, so tail pages cannot shift later ones.
             saved = {}
-            for key, wanted in selected.items():
+            for key, chunks in plan.items():
                 tensor = self.raw[key]
-                page_bytes = self.residency.storages[key].page_bytes
-                ordered = sorted(wanted)
+                size = sum(chunk for _offset, chunk in chunks)
                 try:
-                    host = torch.empty(len(ordered) * page_bytes,
-                                       dtype=torch.uint8, pin_memory=True)
+                    host = torch.empty(size, dtype=torch.uint8, pin_memory=True)
                 except Exception:  # noqa: BLE001
-                    host = torch.empty(len(ordered) * page_bytes,
-                                       dtype=torch.uint8)
-                for index, offset in enumerate(ordered):
-                    host[index * page_bytes:(index + 1) * page_bytes].copy_(
-                        tensor[offset:offset + page_bytes])
-                saved[key] = (ordered, host)
+                    host = torch.empty(size, dtype=torch.uint8)
+                records = []
+                cursor = 0
+                for offset, chunk in chunks:
+                    host[cursor:cursor + chunk].copy_(
+                        tensor[offset:offset + chunk])
+                    records.append((offset, cursor, chunk))
+                    cursor += chunk
+                saved[key] = (records, host)
             if saved:
                 # Every copy above is synchronous, so the selected pages can
                 # retire in one fenced transition; the rest stay resident.
+                selected = {key: {offset for offset, _chunk in chunks}
+                            for key, chunks in plan.items()}
                 remaining = {key: set(mapped) - selected.get(key, set())
                              for key, mapped in self.residency.mapped.items()}
                 eligible = {key: set(selected.get(key, set()))
@@ -503,17 +518,23 @@ class NativeStorageArena:
         if not saved:
             return 0
         with self._lock:
-            self.residency.ensure(
-                {key: set(pages) for key, (pages, _host) in saved.items()})
+            # A partial snapshot is valid: only the storages this call
+            # offloaded are restored. Every registered key is still sent so
+            # the residency contract can validate the snapshot.
+            desired = {key: set() for key in self.residency.storages}
+            for key, (records, _host) in saved.items():
+                desired[key] = {offset for offset, _host_offset, _chunk
+                                in records}
+            self.residency.ensure(desired)
             restored = 0
-            for key, (ordered, host) in saved.items():
+            for key, (records, host) in saved.items():
                 tensor = self.raw.get(key)
-                storage = self.residency.storages[key]
-                page_bytes = storage.page_bytes
-                for index, offset in enumerate(ordered):
-                    tensor[offset:offset + page_bytes].copy_(
-                        host[index * page_bytes:(index + 1) * page_bytes])
-                    restored += page_bytes
+                if tensor is None:
+                    continue
+                for offset, host_offset, chunk in records:
+                    tensor[offset:offset + chunk].copy_(
+                        host[host_offset:host_offset + chunk])
+                    restored += chunk
             return restored
 
     def transition(self, desired, *, spare_bytes=0, limit_bytes=None, keep=()):
