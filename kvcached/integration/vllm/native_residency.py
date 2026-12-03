@@ -8,7 +8,7 @@ independently of a particular model, device or vLLM installation.
 """
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 
@@ -19,6 +19,9 @@ class NativeOwnership:
     num_blocks: int
     num_groups: int
     owners: dict[str, tuple[tuple[int, int], ...]]
+    # Current hashes of blocks whose KV pages live on host. The worker restores
+    # a block only while this hash still matches the stored copy.
+    hashes: dict[int, object] = field(default_factory=dict)
 
 
 def dummy_state_owners(block_counts, num_requests):
@@ -38,7 +41,9 @@ def dummy_state_owners(block_counts, num_requests):
 
 
 def snapshot_ownership(coordinator, output, *, epoch: int,
-                       decode_group: Callable) -> NativeOwnership:
+                       decode_group: Callable,
+                       hashes: dict | None = None,
+                       skip_prefix: set | None = None) -> NativeOwnership:
     managers = tuple(coordinator.single_type_managers)
     if not managers or epoch < 1:
         raise ValueError("Native residency requires groups and a positive epoch")
@@ -74,10 +79,14 @@ def snapshot_ownership(coordinator, output, *, epoch: int,
     for index, block in enumerate(blocks):
         if block.block_id != index:
             raise ValueError("Native block identity is not indexed by pool position")
-        hashes = set(aliases.get(index, ()))
+        if skip_prefix and index in skip_prefix:
+            # Pages of a host-backed prefix are released; publishing it as a
+            # prefix owner would make every transition map them again.
+            continue
+        block_hashes = set(aliases.get(index, ()))
         if block.block_hash is not None:
-            hashes.add(block.block_hash)
-        for key in hashes:
+            block_hashes.add(block.block_hash)
+        for key in block_hashes:
             add("prefix", decode_group(key), index)
         if block.is_null:
             all_groups("null", index)
@@ -94,5 +103,12 @@ def snapshot_ownership(coordinator, output, *, epoch: int,
     for copy in output.kv_cache_block_copies or ():
         all_groups("step-io", copy.src_block_id)
         all_groups("step-io", copy.dst_block_id)
+    # Only blocks scheduled this step may be restored: handing every offloaded
+    # block to the worker would pull the whole host cache back every step.
+    requested_blocks = {block for _group, block in owners['requests']}
+    wanted_hashes = {block_id: value
+                     for block_id, value in (hashes or {}).items()
+                     if block_id in requested_blocks}
     return NativeOwnership(1, epoch, count, groups,
-                           {key: tuple(sorted(value)) for key, value in owners.items()})
+                           {key: tuple(sorted(value)) for key, value in owners.items()},
+                           wanted_hashes)

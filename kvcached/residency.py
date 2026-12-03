@@ -276,6 +276,38 @@ class ResidencyOwners:
         self._pages_revision = self.revision
         return dict(self._pages)
 
+    # Owners that hold live engine state. A caller may only exclude blocks
+    # from the evictable prefix set; excluding a block that is still live in
+    # any of these owners would unmap data a running request is reading.
+    PROTECTED_OWNERS = ('requests', 'null', 'runtime-dummy', 'native-pins',
+                        'native-watchers', 'step-io', 'admission')
+
+    def live_blocks(self) -> set[tuple[int, int]]:
+        blocks = set().union(*self._owners.values())
+        for execution, _ in self._executions.values():
+            blocks.update(execution)
+        return blocks
+
+    def required_pages_excluding(
+            self, excluded_blocks: Iterable[tuple[int, int]]
+    ) -> dict[str, frozenset[int]]:
+        """Pages to keep when the given blocks are evicted.
+
+        Retirement must be decided on logical owners before it is projected
+        onto physical pages: subtracting per-block page sets would also drop a
+        page that a live block shares with the evicted one. Blocks still held
+        by a protected owner are never excluded, even if the caller asks.
+        """
+        excluded = self.layout.validate_blocks(excluded_blocks)
+        protected: set[tuple[int, int]] = set()
+        for owner, blocks in self._owners.items():
+            if owner in self.PROTECTED_OWNERS:
+                protected.update(blocks)
+        for execution, _ in self._executions.values():
+            protected.update(execution)
+        excluded = excluded - protected
+        return self.layout.pages_for(self.live_blocks() - excluded)
+
     def snapshot(self) -> dict:
         return {"revision": self.revision, "owners": len(self._owners),
                 "inflight_executions": len(self._executions),

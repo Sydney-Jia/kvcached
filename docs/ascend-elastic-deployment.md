@@ -81,6 +81,13 @@ Shared by both services (`_env.sh`):
 | `KVCACHED_NATIVE_IDLE_RECLAIM_UTILIZATION` | `0.75` | Ledger fraction that starts idle retirement |
 | `KVCACHED_NATIVE_IDLE_PREFIX_EVICT` | `8` | Cold prefix blocks evicted per idle/pressure point |
 | `KVCACHED_NATIVE_GATE_PROBE_EPOCHS` | `16` | Busy-step period for the pressure-only probe (TP > 1) |
+| `KVCACHED_GPU_UTILIZATION` | `0.97` | Fraction of the device the KV ledger may use; the rest is driver headroom (default `0.95`) |
+| `KVCACHED_NATIVE_VALUE_EVICT` | `0` | Experimental: order cached prefixes by time since last use |
+| `KVCACHED_NATIVE_PREFIX_TAU_S` | `600` | Decay constant used when value eviction is on |
+| `KVCACHED_NATIVE_PREFIX_FLOOR_BLOCKS` | `0` | Cached blocks pressure must never evict below |
+| `KVCACHED_NATIVE_HANDOFF_EVICT` | `64` | Blocks evicted when the peer asks for a page release |
+| `KVCACHED_NATIVE_HANDOFF_TTL_S` | `30` | Lifetime of a handoff request |
+| `KVCACHED_NATIVE_ALLOW_SLEEP` | `0` | Opt-in: let the worker coexist with vLLM sleep mode |
 
 LLM only (`_llm.sh`):
 
@@ -257,6 +264,100 @@ Hardware notes from the validation host:
   engine's HCCL communicator fails to initialize. Give each engine its own
   pair.
 
+## Prefix eviction order, budget headroom and weight residency (2026-11-24)
+
+Two runs ran back to back on card 6 with identical configuration; only the
+cached-prefix eviction order changed.
+
+| Run | Total wall | Median | Max | ok / failed | Gate reclaims |
+|---|---|---|---|---|---|
+| FIFO order (default) | 2776.1 s | 274.9 s | 912.0 s | 497 / 5 | 31 |
+| Value order (`VALUE_EVICT=1`) | 2787.8 s | 271.6 s | 913.2 s | 497 / 5 | 13 |
+
+The value order evicts fewer blocks (13 versus 31 reclaims) but does not move
+the wall time: on this workload the recompute saved by keeping recently used
+prefixes is not measurable. It stays **off by default**; the estimator, the
+floor knob and the handoff path remain available for workloads with long
+reused prefixes.
+
+Both runs used `KVCACHED_GPU_UTILIZATION=0.97`, and both were about 5 % faster
+than the earlier 2926.3 s run taken at the `0.95` default. That change gives
+the ledger roughly 1.8 GiB more usable memory before the driver headroom
+starts. The earlier run used another card under a different host load, so treat
+the comparison as indicative; the two new arms do show that `0.97` is stable.
+
+### Cross-engine page handoff
+
+Under a tight shared budget one engine can be rejected for the whole
+`ENSURE_WAIT_S` window and die. The gate now writes a per-device handoff
+request (`/dev/shm/kvcached-native-handoff-<digest>.json`, TTL 30 s) when an
+`ensure` hits a capacity rejection. The peer scheduler evicts up to
+`HANDOFF_EVICT` cold prefixes when it sees the request, and the peer worker
+retires its unowned pages once at the next step boundary. The request is
+ignored by its author and cleared when the requester succeeds. It fired in an
+early run (27 peer releases), but it cannot help when the device has no
+unowned pages at all — in that failure the headroom change was the actual fix.
+
+### Weight residency (sleep mode)
+
+Whole-model sleep coexists with the native worker only after opting in with
+`KVCACHED_NATIVE_ALLOW_SLEEP=1`: sleep level 1 freed 34.94 GiB in 1.26 s and
+wake restored it in 0.73 s, with identical outputs and no device or gate
+errors. A controller (`tools/weight_residency_controller.py`) wakes an engine
+on an agent hint and releases it after a grace period when the pressure
+engine's KV usage is high. It was validated end to end (sleep 1.58 s → hint →
+wake 1.02 s → request 200 → idle → sleep 0.83 s); it is **not** part of the
+measured 36-trace totals above.
+
+Serving the sleeping engine needs `--enable-sleep-mode` on that engine as well
+as `KVCACHED_NATIVE_ALLOW_SLEEP=1`. Without it, vllm-ascend appends
+`expandable_segments:True` to `PYTORCH_NPU_ALLOC_CONF`, and `/sleep?level=1`
+fails with `AssertionError: Expandable segments are not compatible with memory
+pool` (HTTP 500). With the flag, the platform's `_disable_expandable_segments`
+path runs and sleep/wake work under the native worker.
+
+### Overcommit handoff: shrink before wake (2026-11-25)
+
+Card 6, two engines of the same 27B model, LLM pool 32 GiB virtual / 471 375
+tokens, VLM pool 1.9 GiB with sleep mode. With the VLM resident the shared
+budget for both KV arenas is about 20.2 GB; with it asleep the LLM can map its
+whole pool. The controller runs with `--pressure-from llm --sleepable vlm
+--shrink-role llm --shrink-target-bytes 12 GiB`.
+
+Pressure signal: `vllm:kv_cache_usage_perc` counts cached prefix blocks as
+free, so a pool held by prefix cache reports ~0.03 while idle. The unambiguous
+signal is `vllm:num_requests_waiting_by_reason{reason="capacity"}`; the
+controller sleeps the sleepable engine when that is non-zero, and keeps the
+last usage sample for the windows where vLLM exports none.
+
+A truly idle vLLM blocks on its input queue, so a handoff file is read only
+when the next step runs. The controller therefore nudges the pressure engine
+with one token after writing the shrink request, and the scheduler also
+answers shrink requests on busy steps (it runs between steps, so the
+transition's fence only waits for the previous one). An answered generation is
+not re-applied until the controller clears the file.
+
+Measured run, in order:
+
+| Stage | Observation |
+|---|---|
+| Wave 1, VLM resident | 12 × 16 876-token requests, 27.3 s; capacity waiting reaches 10 |
+| Controller sleep | `sleep` 0.685 s at `capacity_waiting=10`, `kv_usage=0.034` |
+| Wave 2, VLM asleep | 8 × 16 875-token requests, 18.16 s; LLM mapped 17.05 GB |
+| Hint → shrink | 318 cold blocks evicted, 18.96 GB reclaimed, ACK mapped 9.19 GB (target 12 GB) |
+| Wake | `/wake_up` 0.82 s, VLM chat 200 |
+
+The failure this prevents was reproduced first: waking the VLM while the LLM
+still held ~28 GB killed its EngineCore (`EngineDeadError`, device allocation
+failure). The shrink ACK is therefore load-bearing, not advisory.
+
+### Device OOM classification
+
+Ascend status 207001 (`ACL_ERROR_RT_MEMORY_ALLOCATION`) is now normalised to
+the `capacity_exhausted:` prefix after rollback, so a transient full device
+takes the allocator-relief and elastic retry path instead of killing the
+engine.
+
 ## Known issues
 
 - **Do not enable `KVCACHED_NATIVE_RETIRE_ASYNC`.** An asynchronous unmap can
@@ -265,7 +366,9 @@ Hardware notes from the validation host:
   points and in the synchronous pressure transition.
 - A capacity rejection waits up to `KVCACHED_NATIVE_ENSURE_WAIT_S`; running the
   VLM under capacity admission instead produced repeated client timeouts
-  (`vlm HTTP 0`), so both engines use the gate.
+  (`vlm HTTP 0`), so both engines use the gate. When that window expires with
+  no release from the peer or the controller, the EngineCore still dies: the
+  capacity-waiting rule is what keeps the window from being reached.
 - `task_159` returns five to six VLM HTTP 400s
   (`Number of samples, ... must be non-negative`); this predates the branch
   and is also present in the capacity baseline.

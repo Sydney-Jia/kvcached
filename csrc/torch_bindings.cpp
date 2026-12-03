@@ -30,6 +30,7 @@
 #include "constants.hpp"
 #include "gpu_vmm.hpp"
 #include "page_allocator.hpp"
+#include "retire_stats.hpp"
 #include "torch_utils.hpp"
 #include "transaction_error.hpp"
 
@@ -95,6 +96,38 @@ map_to_kv_tensors_with_result(const std::vector<offset_t> &offsets,
   return allocator->map_to_kv_tensors_with_result(offsets);
 }
 
+int64_t import_shareable_region(uint64_t shareable, int64_t size,
+                                int64_t group_id = 0) {
+  py::gil_scoped_release release;
+  auto allocator = FTensorAllocator::global_allocator(group_id);
+  return allocator->import_shareable_region(shareable,
+                                            static_cast<size_t>(size));
+}
+
+bool map_external_region(int64_t offset, int64_t token, int64_t group_id = 0) {
+  py::gil_scoped_release release;
+  auto allocator = FTensorAllocator::global_allocator(group_id);
+  return allocator->map_external_region(offset, token);
+}
+
+bool unmap_external_region(int64_t offset, int64_t group_id = 0) {
+  py::gil_scoped_release release;
+  auto allocator = FTensorAllocator::global_allocator(group_id);
+  return allocator->unmap_external_region(offset);
+}
+
+bool release_imported_region(int64_t token, int64_t group_id = 0) {
+  py::gil_scoped_release release;
+  auto allocator = FTensorAllocator::global_allocator(group_id);
+  return allocator->release_imported_region(token);
+}
+
+bool is_external_region(int64_t offset, int64_t group_id = 0) {
+  py::gil_scoped_release release;
+  auto allocator = FTensorAllocator::global_allocator(group_id);
+  return allocator->is_external_region(offset);
+}
+
 size_t kv_mapping_page_size(int64_t group_id = 0) {
   py::gil_scoped_release release;
   auto allocator = FTensorAllocator::global_allocator(group_id);
@@ -141,6 +174,34 @@ py::dict physical_growth_result(bool success,
 }
 
 } // namespace
+
+// Counters for the physical-retirement path. `reset` clears after reading so a
+// benchmark can measure one transaction at a time.
+py::dict vmm_retire_stats(bool reset = false) {
+  auto &s = kvcached::retire_stats();
+  auto take = [reset](std::atomic<uint64_t> &v) -> uint64_t {
+    uint64_t value = v.load(std::memory_order_relaxed);
+    if (reset) {
+      v.store(0, std::memory_order_relaxed);
+    }
+    return value;
+  };
+  py::dict d;
+  d["prepare_total_ns"] = take(s.prepare_total_ns);
+  d["commit_total_ns"] = take(s.commit_total_ns);
+  d["lock_wait_ns"] = take(s.lock_wait_ns);
+  d["page_unmap_ops"] = take(s.page_unmap_ops);
+  d["page_unmap_ns"] = take(s.page_unmap_ns);
+  d["zero_map_ops"] = take(s.zero_map_ops);
+  d["zero_map_ns"] = take(s.zero_map_ns);
+  d["zero_unmap_ops"] = take(s.zero_unmap_ops);
+  d["zero_unmap_ns"] = take(s.zero_unmap_ns);
+  d["phys_map_ops"] = take(s.phys_map_ops);
+  d["phys_map_ns"] = take(s.phys_map_ns);
+  d["phys_free_ops"] = take(s.phys_free_ops);
+  d["phys_free_ns"] = take(s.phys_free_ns);
+  return d;
+}
 
 py::dict prepare_map_to_kv_tensors(const std::string &transaction_id,
                                    const std::vector<offset_t> &offsets,
@@ -652,6 +713,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("group_id") = 0);
   m.def("kv_mapping_page_size", &kvcached::kv_mapping_page_size,
         py::arg("group_id") = 0);
+  m.def("import_shareable_region", &kvcached::import_shareable_region,
+        py::arg("shareable"), py::arg("size"), py::arg("group_id") = 0);
+  m.def("map_external_region", &kvcached::map_external_region,
+        py::arg("offset"), py::arg("token"), py::arg("group_id") = 0);
+  m.def("unmap_external_region", &kvcached::unmap_external_region,
+        py::arg("offset"), py::arg("group_id") = 0);
+  m.def("release_imported_region", &kvcached::release_imported_region,
+        py::arg("token"), py::arg("group_id") = 0);
+  m.def("is_external_region", &kvcached::is_external_region,
+        py::arg("offset"), py::arg("group_id") = 0);
   m.def("set_instance_budget_limit", &kvcached::set_instance_budget_limit,
         py::arg("bytes"), py::arg("revision"), py::arg("group_id") = 0);
   m.def("recalibrate_physical_budget", &kvcached::recalibrate_physical_budget,
@@ -677,6 +748,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("transaction_id"), py::arg("group_id") = 0);
   m.def("current_device_pci_bus_id", &kvcached::current_device_pci_bus_id,
         "current_device_pci_bus_id");
+  m.def("vmm_retire_stats", &kvcached::vmm_retire_stats, "vmm_retire_stats",
+        py::arg("reset") = false);
   m.def("prepare_unmap_from_kv_tensors",
         &kvcached::prepare_unmap_from_kv_tensors,
         "prepare_unmap_from_kv_tensors", py::arg("offsets"),

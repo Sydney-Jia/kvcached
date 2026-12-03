@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <atomic>
+#include <cstdlib>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "ftensor.hpp"
 #include "gpu_utils.hpp"
 #include "page.hpp"
+#include "retire_stats.hpp"
 #include "torch_utils.hpp"
 #include "transaction_error.hpp"
 
@@ -42,6 +44,21 @@ void throw_on_gpu_error(Status status, const char *operation) {
   throw StateConsistencyError(std::string("state_inconsistency: ") + operation +
                               " failed: " + original_error +
                               "; rollback failed: " + rollback_error);
+}
+
+// When disabled, a retired page is left unmapped instead of being re-mapped
+// to the shared zero page. Callers must guarantee that free pages are never
+// accessed; the saving is one VMM call per page on retire and per restore.
+bool zero_backfill_enabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("KVCACHED_ZERO_BACKFILL");
+    if (value == nullptr || *value == '\0') {
+      return true;
+    }
+    return !(value[0] == '0' || value[0] == 'f' || value[0] == 'F' ||
+             value[0] == 'n' || value[0] == 'N');
+  }();
+  return enabled;
 }
 
 } // namespace
@@ -97,7 +114,15 @@ FTensor::FTensor(const std::string &name, size_t size,
       page_size_(page_size > 0 ? page_size : kPageSize), dtype_(dtype),
       dev_(dev), zero_page_(zero_page) {
   vaddr_ = alloc_virtual_mem(dev_, size_);
-  init_with_zero_();
+  if (is_accelerator_device(dev_) && !zero_backfill_enabled()) {
+    // Leave the whole range unmapped. The Python integration keeps null /
+    // padding pages in its required set, so nothing reads a free VA.
+    for (size_t offset = 0; offset < size_; offset += page_size_) {
+      unmapped_pages_.insert(offset / page_size_);
+    }
+  } else {
+    init_with_zero_();
+  }
 
   auto num_elems = static_cast<int64_t>(size / element_size(dtype_));
   std::vector<int64_t> sizes = {num_elems};
@@ -121,8 +146,16 @@ FTensor::~FTensor() {
       // Tolerate stale VMM mappings during teardown: log, do not abort.
 #if defined(KVCACHED_USE_ASCEND)
       // CANN unmaps one original mapping at a time, unlike CUDA/HIP ranges.
-      auto res = gpu_vmm::mem_unmap(vaddr_, page_size_);
-      for (size_t offset = page_size_; offset < size_; offset += page_size_) {
+      // Pages retired without a zero-page backfill have no mapping of their
+      // own, and region pages are released with the region, so both are
+      // skipped here.
+      gpu_vmm::status_t res{};
+      for (size_t offset = 0; offset < size_; offset += page_size_) {
+        const page_id_t page_id = offset / page_size_;
+        if (unmapped_pages_.count(page_id) > 0 ||
+            is_external_region(static_cast<offset_t>(offset))) {
+          continue;
+        }
         auto status = gpu_vmm::mem_unmap(
             reinterpret_cast<char *>(vaddr_) + offset, page_size_);
         if (!gpu_vmm::is_success(status))
@@ -166,16 +199,30 @@ bool FTensor::map(offset_t offset) {
 
   auto vaddr = reinterpret_cast<generic_ptr_t>(
       reinterpret_cast<uintptr_t>(vaddr_) + offset);
+  bool was_unmapped = false;
   if (is_accelerator_device(dev_)) {
-    throw_on_gpu_error(gpu_vmm::mem_unmap(vaddr, page_size_),
-                       "zero page unmap");
+    // Pages retired with backfill disabled, or released by a region detach,
+    // are already unmapped; skip the zero-page unmap for them.
+    was_unmapped = unmapped_pages_.erase(page_id) > 0;
+    if (!was_unmapped) {
+      ScopedStat zero_unmap(retire_stats().zero_unmap_ns,
+                            &retire_stats().zero_unmap_ops);
+      throw_on_gpu_error(gpu_vmm::mem_unmap(vaddr, page_size_),
+                         "zero page unmap");
+    }
   }
 
   bool physical_page_mapped = false;
   std::unique_ptr<Page> page;
   try {
     page = make_unique_page(dev_, page_id, page_size_);
-    if (!page->map(vaddr)) {
+    bool page_mapped = false;
+    {
+      ScopedStat phys_map(retire_stats().phys_map_ns,
+                          &retire_stats().phys_map_ops);
+      page_mapped = page->map(vaddr);
+    }
+    if (!page_mapped) {
       throw std::runtime_error("physical page map returned false");
     }
     physical_page_mapped = true;
@@ -200,8 +247,8 @@ bool FTensor::map(offset_t offset) {
       page->record_unmap();
     }
     try {
-      if (!map_(zero_page_.get(), offset)) {
-        throw std::runtime_error("zero page map returned false");
+      if (!restore_free_state_(page_id, offset, was_unmapped)) {
+        throw std::runtime_error("free state restore returned false");
       }
       if (page) {
         page->release();
@@ -243,14 +290,28 @@ bool FTensor::map_reserved(offset_t offset, std::unique_ptr<Page> &page) {
 
   auto vaddr = reinterpret_cast<generic_ptr_t>(
       reinterpret_cast<uintptr_t>(vaddr_) + offset);
+  bool was_unmapped = false;
   if (is_accelerator_device(dev_)) {
-    throw_on_gpu_error(gpu_vmm::mem_unmap(vaddr, page_size_),
-                       "zero page unmap");
+    // Pages retired with backfill disabled, or released by a region detach,
+    // are already unmapped; skip the zero-page unmap for them.
+    was_unmapped = unmapped_pages_.erase(page_id) > 0;
+    if (!was_unmapped) {
+      ScopedStat zero_unmap(retire_stats().zero_unmap_ns,
+                            &retire_stats().zero_unmap_ops);
+      throw_on_gpu_error(gpu_vmm::mem_unmap(vaddr, page_size_),
+                         "zero page unmap");
+    }
   }
 
   bool physical_page_mapped = false;
   try {
-    if (!page->map(vaddr)) {
+    bool page_mapped = false;
+    {
+      ScopedStat phys_map(retire_stats().phys_map_ns,
+                          &retire_stats().phys_map_ops);
+      page_mapped = page->map(vaddr);
+    }
+    if (!page_mapped) {
       throw std::runtime_error("physical page map returned false");
     }
     physical_page_mapped = true;
@@ -275,8 +336,8 @@ bool FTensor::map_reserved(offset_t offset, std::unique_ptr<Page> &page) {
       page->record_unmap();
     }
     try {
-      if (!map_(zero_page_.get(), offset)) {
-        throw std::runtime_error("zero page map returned false");
+      if (!restore_free_state_(page_id, offset, was_unmapped)) {
+        throw std::runtime_error("free state restore returned false");
       }
       if (page) {
         page->release();
@@ -311,7 +372,92 @@ bool FTensor::unmap(offset_t offset) {
 bool FTensor::is_mapped_(offset_t offset) const {
   validate_offset_(offset);
   assert(offset % page_size_ == 0); // Ensure alignment.
-  return mapping_.find(offset / page_size_) != mapping_.end();
+  if (mapping_.find(offset / page_size_) != mapping_.end())
+    return true;
+  // A page inside an external region is backed by that region's mapping.
+  auto it = regions_.upper_bound(offset);
+  if (it == regions_.begin())
+    return false;
+  --it;
+  return offset >= it->first && offset < it->first + it->second;
+}
+
+bool FTensor::is_external_region(offset_t offset) const {
+  auto it = regions_.upper_bound(offset);
+  if (it == regions_.begin())
+    return false;
+  --it;
+  return offset >= it->first && offset < it->first + it->second;
+}
+
+bool FTensor::attach_external_region(offset_t offset, size_t size,
+                                     gpu_vmm::allocation_handle_t handle) {
+  validate_offset_(offset);
+  if (size == 0 || size % page_size_ != 0)
+    throw std::invalid_argument("external region size must be page aligned");
+  if (size > size_ - offset)
+    throw std::invalid_argument("external region exceeds the KV tensor");
+  // The region must not overlap a per-page mapping or another region.
+  const page_id_t first = offset / page_size_;
+  const page_id_t last = (offset + size) / page_size_;
+  for (page_id_t page = first; page < last; ++page) {
+    if (mapping_.find(page) != mapping_.end())
+      throw std::invalid_argument("external region overlaps a mapped page");
+  }
+  for (const auto &[start, length] : regions_) {
+    if (offset < start + length && start < offset + size)
+      throw std::invalid_argument("external regions overlap");
+  }
+  auto vaddr = reinterpret_cast<generic_ptr_t>(
+      reinterpret_cast<uintptr_t>(vaddr_) + offset);
+  if (is_accelerator_device(dev_)) {
+    // The tensor's address range is pre-mapped with the shared zero page and
+    // that path does not touch mapping_; those mappings must go before one
+    // contiguous region mapping can take the range. This is a one-time cost
+    // per region establishment, not per borrow cycle.
+    for (size_t cursor = 0; cursor < size; cursor += page_size_) {
+      const page_id_t region_page =
+          (offset + static_cast<offset_t>(cursor)) / page_size_;
+      if (unmapped_pages_.erase(region_page) > 0) {
+        continue; // released by an earlier detach; nothing to unmap
+      }
+      auto page_vaddr = reinterpret_cast<generic_ptr_t>(
+          reinterpret_cast<uintptr_t>(vaddr_) + offset + cursor);
+      gpu_vmm::mem_unmap(page_vaddr, page_size_);
+    }
+    auto status = gpu_vmm::mem_map(vaddr, size, 0, handle);
+    if (!gpu_vmm::is_success(status))
+      return false;
+    // These pages are region-backed now; a later detach leaves them unmapped.
+    for (page_id_t page = first; page < last; ++page) {
+      unmapped_pages_.erase(page);
+    }
+  }
+  regions_.emplace(offset, size);
+  return true;
+}
+
+bool FTensor::detach_external_region(offset_t offset) {
+  auto found = regions_.find(offset);
+  if (found == regions_.end())
+    return false;
+  auto vaddr = reinterpret_cast<generic_ptr_t>(
+      reinterpret_cast<uintptr_t>(vaddr_) + offset);
+  if (is_accelerator_device(dev_)) {
+    auto status = gpu_vmm::mem_unmap(vaddr, found->second);
+    if (!gpu_vmm::is_success(status))
+      throw StateConsistencyError(
+          "external region unmap failed in the VMM backend");
+    // The region's VAs have no per-page mapping after this. Track them so a
+    // later attach or map() does not try to release a zero page.
+    const page_id_t first = offset / page_size_;
+    const page_id_t last = (offset + found->second) / page_size_;
+    for (page_id_t page = first; page < last; ++page) {
+      unmapped_pages_.insert(page);
+    }
+  }
+  regions_.erase(found);
+  return true;
 }
 
 bool FTensor::unmap_retain_(offset_t offset,
@@ -330,13 +476,29 @@ bool FTensor::unmap_retain_(offset_t offset,
   auto vaddr = reinterpret_cast<generic_ptr_t>(
       reinterpret_cast<uintptr_t>(vaddr_) + offset);
   if (is_accelerator_device(dev_)) {
+    ScopedStat page_unmap(retire_stats().page_unmap_ns,
+                          &retire_stats().page_unmap_ops);
     throw_on_gpu_error(gpu_vmm::mem_unmap(vaddr, page_size_),
                        "physical page unmap");
     mapping->second->record_unmap();
   }
 
+  if (is_accelerator_device(dev_) && !zero_backfill_enabled()) {
+    // Leave the VA unmapped. restore_free_state_ knows this page is free.
+    unmapped_pages_.insert(page_id);
+    retained_page = std::move(mapping->second);
+    mapping_.erase(mapping);
+    return true;
+  }
+
   try {
-    if (!map_(zero_page_.get(), offset)) {
+    bool zero_mapped = false;
+    {
+      ScopedStat zero_map(retire_stats().zero_map_ns,
+                          &retire_stats().zero_map_ops);
+      zero_mapped = map_(zero_page_.get(), offset);
+    }
+    if (!zero_mapped) {
       throw std::runtime_error("zero page map returned false");
     }
   } catch (const std::exception &error) {
@@ -373,9 +535,15 @@ bool FTensor::restore_mapping_(offset_t offset,
 
   auto vaddr = reinterpret_cast<generic_ptr_t>(
       reinterpret_cast<uintptr_t>(vaddr_) + offset);
+  bool was_unmapped = false;
   if (is_accelerator_device(dev_)) {
-    throw_on_gpu_error(gpu_vmm::mem_unmap(vaddr, page_size_),
-                       "rollback zero page unmap");
+    // Pages retired with backfill disabled, or released by a region detach,
+    // are already unmapped; skip the zero-page unmap for them.
+    was_unmapped = unmapped_pages_.erase(page_id) > 0;
+    if (!was_unmapped) {
+      throw_on_gpu_error(gpu_vmm::mem_unmap(vaddr, page_size_),
+                         "rollback zero page unmap");
+    }
   }
 
   bool physical_page_mapped = false;
@@ -396,8 +564,8 @@ bool FTensor::restore_mapping_(offset_t offset,
       retained_page->record_unmap();
     }
     try {
-      if (!map_(zero_page_.get(), offset)) {
-        throw std::runtime_error("zero page restore returned false");
+      if (!restore_free_state_(page_id, offset, was_unmapped)) {
+        throw std::runtime_error("free state restore returned false");
       }
     } catch (const std::exception &rollback_error) {
       throw_rollback_error("physical page restore", original_error,
@@ -406,6 +574,17 @@ bool FTensor::restore_mapping_(offset_t offset,
     throw std::runtime_error("physical page restore failed: " + original_error);
   }
   return true;
+}
+
+bool FTensor::restore_free_state_(page_id_t page_id, offset_t offset,
+                                  bool was_unmapped) {
+  if (was_unmapped) {
+    // The page was left unmapped on retirement; keep that state so a later
+    // map() does not try to unmap a non-existent zero-page mapping.
+    unmapped_pages_.insert(page_id);
+    return true;
+  }
+  return map_(zero_page_.get(), offset);
 }
 
 bool FTensor::map_(Page *page, offset_t offset, bool set_access) {

@@ -34,8 +34,15 @@ class NativeElasticWorker(NPUWorker):
         config = self.vllm_config
         if not self.use_v2_model_runner:
             raise ValueError("This adapter requires the native V2 allocation/view contract")
-        if config.model_config.enable_sleep_mode:
-            raise ValueError("Only one physical storage owner is permitted; disable sleep mode")
+        # The native arena owns the KV physical pages through VMM, while sleep
+        # mode offloads torch-allocated weights through CaMemAllocator. Both can
+        # coexist only if the allocator never touches the VMM pages; that has to
+        # be validated on hardware before the opt-in is used.
+        self.native_allow_sleep = os.getenv('KVCACHED_NATIVE_ALLOW_SLEEP', '0') == '1'
+        if config.model_config.enable_sleep_mode and not self.native_allow_sleep:
+            raise ValueError(
+                "Only one physical storage owner is permitted; disable sleep mode "
+                "or set KVCACHED_NATIVE_ALLOW_SLEEP=1 after validating coexistence")
         if config.scheduler_config.async_scheduling:
             raise ValueError("Queued execution needs an ownership-delivery protocol; use synchronous scheduling")
         if config.kv_transfer_config is not None:
@@ -45,6 +52,8 @@ class NativeElasticWorker(NPUWorker):
                 raise ValueError(f"{axis} requires an additional distributed lifetime contract")
         self.native_arena = None
         self.native_owners = None
+        # Pages saved by the opt-in KV offload; restored before wake resumes.
+        self._kv_offload_saved = None
         self.native_epoch = 0
         self.native_capacity_enabled = os.getenv('KVCACHED_NATIVE_CAPACITY') == '1'
         # Sparse physical mapping is a residency property, not an admission
@@ -52,6 +61,15 @@ class NativeElasticWorker(NPUWorker):
         # still be able to reserve the pool and map pages on demand.
         self.native_lazy_storage = os.getenv('KVCACHED_NATIVE_LAZY_STORAGE') == '1'
         self.native_elastic = self.native_capacity_enabled or self.native_lazy_storage
+        # VMM page size. Every map/unmap/offload transaction costs milliseconds
+        # per page, so the page size sets the offload throughput: a measured
+        # 2 MiB page moves 2.1 GB/s, an 8 MiB page 28 GB/s. Release precision
+        # equals one page (the pool is a single unified byte tensor).
+        try:
+            self.native_page_bytes = max(
+                2, int(os.getenv('KVCACHED_NATIVE_PAGE_SIZE_MB', '2'))) << 20
+        except ValueError:
+            self.native_page_bytes = 2 << 20
         limit = os.getenv('KVCACHED_NATIVE_LIMIT_BYTES')
         prefix = os.getenv('KVCACHED_NATIVE_PREFIX_BLOCKS')
         self.native_budget = NativeBudgetState(NativeBudget(
@@ -114,6 +132,185 @@ class NativeElasticWorker(NPUWorker):
 
                 setattr(torch.npu.NPUGraph, method, traced)
 
+    def _offload_scope(self):
+        """Pages eviction cannot free: the blocks held by live requests."""
+        if os.getenv('KVCACHED_NATIVE_OFFLOAD_KV_SCOPE', 'active') == 'all':
+            # Validation/debug: swap the whole mapped set, including the
+            # prefixes a paused engine would otherwise resume with.
+            return None
+        owners = getattr(self.native_owners, '_owners', None)
+        if not isinstance(owners, dict):
+            return None
+        blocks = owners.get('requests')
+        if not blocks:
+            return {}
+        try:
+            return self.native_owners.layout.pages_for(list(blocks))
+        except Exception as error:  # noqa: BLE001
+            print('KVCACHED_KV_OFFLOAD_SCOPE_FAILED '
+                  + repr(error)[:120], flush=True)
+            return None
+
+    def load_model(self, *args, **kwargs):
+        model = super().load_model(*args, **kwargs)
+        if model is None:
+            # NPUWorker.load_model() stores the module on the runner.
+            model = getattr(getattr(self, 'model_runner', None), 'model', None)
+        # M0 of the weight-streaming plan: keep the vision tower (and optional
+        # first layers) resident across sleep instead of restoring all weights.
+        if (model is not None
+                and os.getenv('KVCACHED_VLM_PERSIST_WEIGHTS') == '1'):
+            try:
+                self._tag_persistent_weights(model)
+            except Exception as error:  # noqa: BLE001
+                print('KVCACHED_PERSIST_TAG_FAILED ' + repr(error)[:160],
+                      flush=True)
+        self._stream_plan = None
+        if (model is not None
+                and os.getenv('KVCACHED_VLM_STREAM_WAKE') == '1'
+                and os.getenv('KVCACHED_NATIVE_ROLE') == 'vlm'):
+            try:
+                from vllm_ascend.device_allocator.camem import CaMemAllocator
+                from kvcached.integration.vllm import vlm_stream_wake
+                self._stream_plan = vlm_stream_wake.attach(
+                    self, model, CaMemAllocator.get_instance())
+            except Exception as error:  # noqa: BLE001
+                print('KVCACHED_STREAM_ATTACH_FAILED ' + repr(error)[:160],
+                      flush=True)
+        return model
+
+    def _tag_persistent_weights(self, model):
+        """Retag selected weight allocations as vLLM sleep-persistent.
+
+        CAMem neither offloads nor unmaps ``sleep_persistent`` allocations, so
+        the tagged tensors stay on the device through sleep and are skipped by
+        the wake restore. This is a tag change only: no reload, no copy.
+        """
+        import re
+        from vllm_ascend.device_allocator.camem import CaMemAllocator
+        try:
+            layers = int(os.getenv('KVCACHED_VLM_PERSIST_LAYERS', '0'))
+        except ValueError:
+            layers = 0
+        visual = os.getenv('KVCACHED_VLM_PERSIST_VISUAL', '1') == '1'
+        if layers <= 0 and not visual:
+            return
+        pattern = re.compile(r'layers\.(\d+)\.')
+        # embed_tokens runs before any layer hook can fire and lm_head runs
+        # after the last chunk, so keep them resident: they are small and
+        # racing them against the async copies would fault the first step.
+        resident = (('embed_tokens', 'lm_head', 'final_norm')
+                    if os.getenv('KVCACHED_VLM_PERSIST_EXTRA') == '1'
+                    else ())
+        selected = []
+        for name, tensor in (list(model.named_parameters())
+                             + list(model.named_buffers())):
+            parts = name.split('.')
+            is_visual = visual and 'visual' in parts
+            is_resident = any(token in name for token in resident)
+            match = pattern.search(name)
+            if (is_visual or is_resident
+                    or (layers > 0 and match
+                        and int(match.group(1)) < layers)):
+                selected.append(tensor)
+        if not selected:
+            return
+        allocator = CaMemAllocator.get_instance()
+        ranges = sorted(
+            (int(t.data_ptr()),
+             int(t.data_ptr()) + int(t.numel()) * int(t.element_size()))
+            for t in selected)
+        tagged = 0
+        for ptr, data in allocator.pointer_to_data.items():
+            if any(lo <= ptr < hi for lo, hi in ranges):
+                data.tag = CaMemAllocator.sleep_persistent_tag
+                tagged += 1
+        print('KVCACHED_PERSIST_TAG ' + json.dumps(dict(
+            allocations=tagged, tensors=len(selected), visual=visual,
+            layers=layers)), flush=True)
+
+    def sleep(self, level: int = 1) -> None:
+        """Offload weights through vLLM, then optionally swap the KV to host.
+
+        The arena owns the KV pages, so vLLM's sleep never releases them; the
+        opt-in hook copies the live-request pages (after the shrink evicted
+        cold prefixes) to pinned host memory and unmaps them, which lets a
+        peer reuse that memory without losing resumable state. Pair with
+        KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP so block hashes survive.
+        """
+        plan = getattr(self, '_stream_plan', None)
+        if plan is not None and plan.active:
+            # A sleep must not race an unfinished async wake.
+            plan.wait_all()
+        if plan is not None:
+            # Unmapping weights needs every queued kernel to have finished.
+            torch.npu.synchronize()
+        super().sleep(level)
+        self._kv_offload_saved = None
+        if (os.getenv('KVCACHED_NATIVE_OFFLOAD_KV_ON_SLEEP') == '1'
+                and self.native_arena is not None):
+            try:
+                budget = int(os.getenv(
+                    'KVCACHED_NATIVE_OFFLOAD_HOST_BUDGET_BYTES',
+                    str(16 << 30)))
+            except ValueError:
+                budget = 16 << 30
+            scope = self._offload_scope()
+            saved = self.native_arena.offload_pages(pages=scope,
+                                                    budget_bytes=budget)
+            if saved is None:
+                print('KVCACHED_KV_OFFLOAD_SKIPPED '
+                      + json.dumps(dict(reason='host-budget',
+                                        budget=budget)), flush=True)
+                return
+            self._kv_offload_saved = saved
+            pages = sum(len(item[0]) for item in saved.values()) if saved else 0
+            size = (sum(int(host.numel()) for _pages, host in saved.values())
+                    if saved else 0)
+            print('KVCACHED_KV_OFFLOAD ' + json.dumps(
+                dict(level=level, pages=pages, bytes=size,
+                     host_budget=budget)), flush=True)
+
+    def _remaining_wake_tags(self, tags):
+        """Tags the async plan did not handle and the allocator still must."""
+        try:
+            from vllm_ascend.device_allocator.camem import CaMemAllocator
+            present = {getattr(data, 'tag', None)
+                       for data in CaMemAllocator.get_instance()
+                       .pointer_to_data.values()}
+        except Exception:  # noqa: BLE001
+            present = set()
+        present.discard('weights')
+        present.discard('sleep_persistent')
+        present.discard(None)
+        if tags is not None:
+            present &= set(tags)
+        return sorted(present)
+
+    def wake_up(self, tags=None) -> None:
+        saved = getattr(self, '_kv_offload_saved', None)
+        if saved:
+            restored = self.native_arena.restore_pages(saved)
+            self._kv_offload_saved = None
+            print('KVCACHED_KV_RESTORE ' + json.dumps(
+                dict(bytes=restored)), flush=True)
+        # Chunked async wake: map and launch every chunk's H2D copy, then
+        # return. The engine resumes scheduling and the layer hooks wait on
+        # the chunk events as the prefill reaches them.
+        plan = getattr(self, '_stream_plan', None)
+        if (plan is not None and (tags is None or 'weights' in tags)
+                and plan.launch()):
+            # The plan restores the weight pages only. The KV cache was
+            # unmapped by sleep too; without its wake the next sleep would
+            # unmap pages the allocator believes are still mapped (507899).
+            remaining = self._remaining_wake_tags(tags)
+            if remaining:
+                super().wake_up(tags=remaining)
+            else:
+                self.synchronize_device()
+            return
+        super().wake_up(tags)
+
     def initialize_from_config(self, kv_cache_config):
         from kvcached import vmm_ops
         from vllm_ascend.worker.v2 import attn_utils
@@ -134,8 +331,30 @@ class NativeElasticWorker(NPUWorker):
                      reserved=torch.npu.memory_reserved())
         print('KVCACHED_NATIVE_ALLOCATOR_HANDOFF ' + json.dumps(
             dict(rank=self.rank, before=before, after=after)), flush=True)
+        # Footprint that is not KV (weights, workspaces): the budget-derived
+        # running limit needs it to bound active KV on the whole device.
+        native_gate.set_non_kv_bytes(
+            int(after['total'] - after['free']))
         arena = NativeStorageArena(self.device, vmm_ops, self._residency_fence,
+                                   page_bytes=self.native_page_bytes,
                                    lazy=self.native_elastic)
+        if (self.native_elastic
+                and os.getenv('KVCACHED_STORAGE_PAGE_POLICY', '0') == '1'):
+            # Page sizes must be planned before allocation: at allocate() time
+            # only the byte size is known, not the layout or the block stride.
+            from kvcached.integration.vllm.native_storage import (
+                plan_storage_page_sizes)
+            # The mapping granularity is the configured native page size; the
+            # allocator query is unavailable until KV tensors are created.
+            plan = plan_storage_page_sizes(
+                kv_cache_config,
+                int(self.native_page_bytes),
+                target_model_bytes=int(os.getenv(
+                    'KVCACHED_STORAGE_PAGE_TARGET_MB', '192')) << 20,
+                cap_bytes=int(os.getenv(
+                    'KVCACHED_STORAGE_PAGE_CAP_MB', '32')) << 20)
+            arena.set_page_policy(plan['pages'])
+            print('KVCACHED_STORAGE_POLICY ' + json.dumps(plan), flush=True)
         allocate = attn_utils._allocate_kv_cache
         reshape = attn_utils._reshape_kv_cache_v2
         allocations = 0
@@ -220,8 +439,16 @@ class NativeElasticWorker(NPUWorker):
             # dummy pages starve a second engine on the same card. A fixed pool
             # is fully mapped by construction and keeps its backing.
             if self.native_elastic:
-                self.native_arena.transition(
-                    {key: set() for key in self.native_arena.residency.storages})
+                # Keep null/padding (block 0) backed after warmup. With
+                # KVCACHED_ZERO_BACKFILL=0 the range starts unmapped, so
+                # retiring every page would leave the null block pointing at
+                # a hole; the owners table is the single source of truth.
+                required = (
+                    self.native_owners.required_pages()
+                    if self.native_owners is not None else
+                    {key: set()
+                     for key in self.native_arena.residency.storages})
+                self.native_arena.transition(required)
             # Profiling also leaves allocator-cached blocks. Return them before
             # the second engine measures its own pool; nothing is running yet.
             try:
@@ -300,6 +527,20 @@ class NativeElasticWorker(NPUWorker):
         if self.native_mapped_revision != self.native_owners.revision:
             required = self.native_owners.required_pages()
             self._trace_residency('ensure-enter')
+            if (native_gate.installed() and self.native_elastic
+                    and native_gate.peer_release_pending()):
+                # The other engine on this device cannot map because our
+                # unowned pages still hold it. Retire them at this step
+                # boundary; the fence is paid once, not per token.
+                try:
+                    released = self.native_arena.transition(required)
+                    print('KVCACHED_NATIVE_PEER_RELEASE ' + json.dumps(dict(
+                        rank=self.rank,
+                        reclaimed_bytes=int(released.get('reclaimed_bytes', 0)))),
+                        flush=True)
+                except Exception as error:
+                    print('KVCACHED_NATIVE_PEER_RELEASE_FAILED '
+                          + repr(error)[:160], flush=True)
             if self.native_capacity_enabled:
                 # Admission has already materialized all candidate components
                 # on every TP rank. Do not attempt uncoordinated late growth.
@@ -419,10 +660,83 @@ class NativeElasticWorker(NPUWorker):
             # step requires, retirement happens at the scheduler's idle points.
             wait_s = float(os.getenv('KVCACHED_NATIVE_ENSURE_WAIT_S', '60'))
             deadline = time.monotonic() + max(0.0, wait_s)
+            # KV is not the only device consumer: the model forward allocates
+            # workspaces through torch, and with 210 MiB free a 190 MiB
+            # workspace killed the engine. Keep a floor the KV ledger may not
+            # take; waiting here lets the peer sleep instead of dying later.
+            try:
+                floor = max(0, int(os.getenv(
+                    'KVCACHED_NATIVE_TORCH_FLOOR_BYTES', str(1536 << 20))))
+            except ValueError:
+                floor = 1536 << 20
             reclaimed = False
+            last_peer_request = 0.0
             while True:
+                # The peer is restoring its weights on this device. The shrink
+                # ACK promised it the room; growing now would take it back.
+                # The hold covers the gap between writing the ACK and the
+                # controller opening its wake window: without it the engine
+                # resumed growth at once and starved the peer's restore.
+                while ((native_gate.wake_in_progress()
+                        or native_gate.shrink_hold())
+                       and time.monotonic() < deadline):
+                    time.sleep(0.02)
+                if floor and required:
+                    try:
+                        import torch
+                        free_now, _total = torch.npu.mem_get_info()
+                        needed = self._required_bytes(required)
+                        mapped_now = int(native_gate.mapped_bytes())
+                        growth = max(0, needed - mapped_now)
+                        # A zero-growth step cannot be helped by asking the
+                        # peer for room; waiting only stalls a live decode.
+                        # Keep an absolute guard for torch itself.
+                        try:
+                            critical = int(os.getenv(
+                                'KVCACHED_NATIVE_TORCH_FLOOR_MIN_BYTES',
+                                str(512 << 20)))
+                        except ValueError:
+                            critical = 512 << 20
+                        short = ((growth > 0
+                                  and int(free_now) - growth < floor)
+                                 or int(free_now) < critical)
+                    except Exception:  # noqa: BLE001
+                        short = False
+                    if short:
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(
+                                'capacity_exhausted: torch headroom floor '
+                                '(required=%d free=%d floor=%d)'
+                                % (growth, int(free_now), floor))
+                        if not reclaimed:
+                            reclaimed = True
+                            native_gate.request_peer_release(
+                                reason='torch-floor')
+                            last_peer_request = time.monotonic()
+                            try:
+                                self.native_arena.transition(required)
+                            except Exception:
+                                pass
+                        elif time.monotonic() - last_peer_request >= 1.0:
+                            native_gate.request_peer_release(reason='torch-floor')
+                            last_peer_request = time.monotonic()
+                        time.sleep(0.2)
+                        continue
                 try:
-                    return self.native_arena.ensure(required)
+                    grown = self.native_arena.ensure(required)
+                    # A prefix that was swapped to host comes back before this
+                    # step reads it; stale copies are dropped by hash.
+                    hashes = getattr(snapshot, 'hashes', None)
+                    if hashes:
+                        result = native_gate.restore_offloaded_result(hashes)
+                        if result['failed_blocks']:
+                            raise RuntimeError(
+                                'kvcached_restore_failed: blocks=%s errors=%s'
+                                % (sorted(result['failed_blocks']),
+                                   result['failed_blocks']))
+                    if reclaimed:
+                        native_gate.clear_peer_release()
+                    return grown
                 except (MemoryError, RuntimeError) as error:
                     if (not is_capacity_rejection(error)
                             or time.monotonic() >= deadline):
@@ -431,13 +745,20 @@ class NativeElasticWorker(NPUWorker):
                         # The scheduler evicts cold prefixes under pressure;
                         # their pages are still mapped. One synchronous
                         # transition turns that eviction into real capacity,
-                        # which is much cheaper than waiting for a peer.
+                        # and the handoff file asks the peer to do the same.
                         reclaimed = True
+                        native_gate.request_peer_release(reason='elastic-ensure')
+                        last_peer_request = time.monotonic()
                         try:
                             self.native_arena.transition(required)
                         except Exception:
                             pass
                         continue
+                    if time.monotonic() - last_peer_request >= 1.0:
+                        # Another rank may have consumed the shared handoff;
+                        # keep advertising our outstanding physical shortfall.
+                        native_gate.request_peer_release(reason='elastic-ensure')
+                        last_peer_request = time.monotonic()
                     time.sleep(0.2)
         try:
             if self._budget_pressure():
@@ -483,7 +804,7 @@ class NativeElasticWorker(NPUWorker):
             return True
         return charged >= budget * threshold
 
-    def kvcached_native_gate(self, action='idle'):
+    def kvcached_native_gate(self, action='idle', block_ids=None):
         """Rank-local gate hook for a multi-process scheduler.
 
         The scheduler cannot see this process's arena, so it asks each rank to
@@ -491,7 +812,9 @@ class NativeElasticWorker(NPUWorker):
         local ledger state and the bytes retired here.
         """
         response = dict(rank=self.rank, action=action, ok=False,
-                        pressure=False, reclaimed=0)
+                        pressure=False, peer_release_pending=False, reclaimed=0,
+                        mapped_bytes=0, free_bytes=None,
+                        total_bytes=None, non_kv_bytes=0)
         arena = self.native_arena
         if arena is None:
             response['skipped'] = 'no-arena'
@@ -501,12 +824,29 @@ class NativeElasticWorker(NPUWorker):
             return response
         try:
             response['pressure'] = bool(native_gate.pressure())
+            response['peer_release_pending'] = bool(
+                native_gate.peer_release_pending())
+            response['non_kv_bytes'] = int(native_gate.non_kv_bytes())
             if action == 'idle':
-                if response['pressure']:
+                if response['pressure'] or response['peer_release_pending']:
+                    response['reclaimed'] = int(native_gate.reclaim_idle())
+            elif action == 'reclaim_excluding':
+                if block_ids:
+                    response['reclaimed'] = int(
+                        native_gate.reclaim_excluding(list(block_ids)))
+                else:
                     response['reclaimed'] = int(native_gate.reclaim_idle())
             elif action != 'status':
                 response['skipped'] = 'unknown-action'
                 return response
+            response['mapped_bytes'] = int(native_gate.mapped_bytes())
+            free_bytes, total_bytes = native_gate.device_mem_info()
+            if total_bytes is not None:
+                self._cached_total_bytes = total_bytes
+            else:
+                total_bytes = getattr(self, '_cached_total_bytes', None)
+            response['total_bytes'] = total_bytes
+            response['free_bytes'] = free_bytes
             response['ok'] = True
         except Exception as error:
             response['error'] = repr(error)[:160]
@@ -616,3 +956,44 @@ class NativeElasticWorker(NPUWorker):
                       elapsed_ms=(time.monotonic() - started) * 1000)
         print('KVCACHED_GENERIC_CONTROL ' + json.dumps(result), flush=True)
         return result
+
+
+def _install_sleep_prefix_patch() -> None:
+    """Keep the prefix cache across sleep when the arena retains the KV pages.
+
+    The native adapter runs with the legacy autopatcher disabled, so the hook
+    is installed here, in the process that serves the sleep utility call.
+    Only opt-in deployments with KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP=1 lose
+    vLLM's default clear-cache behaviour; the KV pages themselves are owned by
+    the arena and survive the weight offload either way.
+    """
+    try:
+        from vllm.v1.engine.core import EngineCore
+    except Exception as error:  # noqa: BLE001
+        print('KVCACHED_SLEEP_PATCH_SKIP ' + repr(error)[:120], flush=True)
+        return
+    original = getattr(EngineCore, 'sleep', None)
+    if original is None or getattr(original, '_kvcached_keep_prefix', False):
+        return
+
+    def sleep(engine, level=1, mode='abort'):
+        keep = os.getenv('KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP') == '1'
+        print('KVCACHED_SLEEP_KEEP level=%s keep=%s' % (level, keep), flush=True)
+        if level < 1 or not keep:
+            return original(engine, level, mode)
+        original_pause = engine.pause_scheduler
+
+        def pause(mode='abort', clear_cache=True):
+            return original_pause(mode=mode, clear_cache=False)
+
+        engine.pause_scheduler = pause
+        try:
+            return original(engine, level, mode)
+        finally:
+            engine.pause_scheduler = original_pause
+
+    sleep._kvcached_keep_prefix = True
+    EngineCore.sleep = sleep
+
+
+_install_sleep_prefix_patch()
