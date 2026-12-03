@@ -670,6 +670,7 @@ class NativeElasticWorker(NPUWorker):
             except ValueError:
                 floor = 1536 << 20
             reclaimed = False
+            last_peer_request = 0.0
             while True:
                 # The peer is restoring its weights on this device. The shrink
                 # ACK promised it the room; growing now would take it back.
@@ -711,10 +712,14 @@ class NativeElasticWorker(NPUWorker):
                             reclaimed = True
                             native_gate.request_peer_release(
                                 reason='torch-floor')
+                            last_peer_request = time.monotonic()
                             try:
                                 self.native_arena.transition(required)
                             except Exception:
                                 pass
+                        elif time.monotonic() - last_peer_request >= 1.0:
+                            native_gate.request_peer_release(reason='torch-floor')
+                            last_peer_request = time.monotonic()
                         time.sleep(0.2)
                         continue
                 try:
@@ -723,7 +728,12 @@ class NativeElasticWorker(NPUWorker):
                     # step reads it; stale copies are dropped by hash.
                     hashes = getattr(snapshot, 'hashes', None)
                     if hashes:
-                        native_gate.restore_offloaded(hashes)
+                        result = native_gate.restore_offloaded_result(hashes)
+                        if result['failed_blocks']:
+                            raise RuntimeError(
+                                'kvcached_restore_failed: blocks=%s errors=%s'
+                                % (sorted(result['failed_blocks']),
+                                   result['failed_blocks']))
                     if reclaimed:
                         native_gate.clear_peer_release()
                     return grown
@@ -738,11 +748,17 @@ class NativeElasticWorker(NPUWorker):
                         # and the handoff file asks the peer to do the same.
                         reclaimed = True
                         native_gate.request_peer_release(reason='elastic-ensure')
+                        last_peer_request = time.monotonic()
                         try:
                             self.native_arena.transition(required)
                         except Exception:
                             pass
                         continue
+                    if time.monotonic() - last_peer_request >= 1.0:
+                        # Another rank may have consumed the shared handoff;
+                        # keep advertising our outstanding physical shortfall.
+                        native_gate.request_peer_release(reason='elastic-ensure')
+                        last_peer_request = time.monotonic()
                     time.sleep(0.2)
         try:
             if self._budget_pressure():
@@ -788,7 +804,7 @@ class NativeElasticWorker(NPUWorker):
             return True
         return charged >= budget * threshold
 
-    def kvcached_native_gate(self, action='idle'):
+    def kvcached_native_gate(self, action='idle', block_ids=None):
         """Rank-local gate hook for a multi-process scheduler.
 
         The scheduler cannot see this process's arena, so it asks each rank to
@@ -796,7 +812,9 @@ class NativeElasticWorker(NPUWorker):
         local ledger state and the bytes retired here.
         """
         response = dict(rank=self.rank, action=action, ok=False,
-                        pressure=False, reclaimed=0)
+                        pressure=False, peer_release_pending=False, reclaimed=0,
+                        mapped_bytes=0, free_bytes=None,
+                        total_bytes=None, non_kv_bytes=0)
         arena = self.native_arena
         if arena is None:
             response['skipped'] = 'no-arena'
@@ -806,12 +824,29 @@ class NativeElasticWorker(NPUWorker):
             return response
         try:
             response['pressure'] = bool(native_gate.pressure())
+            response['peer_release_pending'] = bool(
+                native_gate.peer_release_pending())
+            response['non_kv_bytes'] = int(native_gate.non_kv_bytes())
             if action == 'idle':
-                if response['pressure']:
+                if response['pressure'] or response['peer_release_pending']:
+                    response['reclaimed'] = int(native_gate.reclaim_idle())
+            elif action == 'reclaim_excluding':
+                if block_ids:
+                    response['reclaimed'] = int(
+                        native_gate.reclaim_excluding(list(block_ids)))
+                else:
                     response['reclaimed'] = int(native_gate.reclaim_idle())
             elif action != 'status':
                 response['skipped'] = 'unknown-action'
                 return response
+            response['mapped_bytes'] = int(native_gate.mapped_bytes())
+            free_bytes, total_bytes = native_gate.device_mem_info()
+            if total_bytes is not None:
+                self._cached_total_bytes = total_bytes
+            else:
+                total_bytes = getattr(self, '_cached_total_bytes', None)
+            response['total_bytes'] = total_bytes
+            response['free_bytes'] = free_bytes
             response['ok'] = True
         except Exception as error:
             response['error'] = repr(error)[:160]

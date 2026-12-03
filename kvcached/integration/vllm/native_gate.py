@@ -34,6 +34,7 @@ def clear():
     global _arena, _owners
     _arena = None
     _owners = None
+    _restore_stats.update(attempted=0, succeeded=0, failed=0, failed_bytes=0)
 
 
 def installed():
@@ -79,6 +80,9 @@ def _instance_name():
 
 
 def _device_key():
+    explicit = os.getenv('KVCACHED_NATIVE_DEVICE_KEY', '').strip()
+    if explicit:
+        return explicit
     try:
         return str(_arena.operations.current_device_pci_bus_id())
     except Exception:
@@ -99,6 +103,7 @@ def request_peer_release(bytes_=0, reason=''):
     if _arena is None:
         return False
     payload = dict(ts=time.time(), source=_instance_name(),
+                   source_role=os.getenv('KVCACHED_NATIVE_ROLE', '').strip(),
                    bytes=int(bytes_), reason=str(reason)[:80])
     path = handoff_path()
     try:
@@ -120,6 +125,10 @@ def peer_release_pending(ttl_s=None):
             ttl_s = float(os.getenv('KVCACHED_NATIVE_HANDOFF_TTL_S', '30'))
         with open(handoff_path(), encoding='utf-8') as handle:
             payload = json.load(handle)
+        source_role = payload.get('source_role')
+        if (source_role
+                and source_role == os.getenv('KVCACHED_NATIVE_ROLE', '').strip()):
+            return False
         if payload.get('source') == _instance_name():
             return False
         return (time.time() - float(payload.get('ts', 0))) <= ttl_s
@@ -196,14 +205,24 @@ def shrink_request(ttl_s=None):
         return None
 
 
-def device_free_bytes():
-    """Device free memory at this instant, if the runtime can report it."""
+def device_mem_info():
+    """Return (free_bytes, total_bytes) in one runtime query, or (None, None)."""
     try:
         import torch
-        free, _total = torch.npu.mem_get_info()
-        return int(free)
+        free, total = torch.npu.mem_get_info()
+        return int(free), int(total)
     except Exception:
-        return None
+        return None, None
+
+
+def device_free_bytes():
+    """Device free memory at this instant, if the runtime can report it."""
+    return device_mem_info()[0]
+
+
+def device_total_bytes():
+    """Device total memory at this instant, if the runtime can report it."""
+    return device_mem_info()[1]
 
 
 def shrink_hold(ttl_s=None):
@@ -388,6 +407,27 @@ _offload_pages = {}
 _offload_blocks = {}   # block id -> {"hash": block hash, "pages": [(key, offset), ...]}
 _offload_bytes = 0
 _restore_failures = {}  # block id -> consecutive ensure() failures
+_restore_stats = {"attempted": 0, "succeeded": 0, "failed": 0, "failed_bytes": 0}
+
+
+def restore_stats():
+    """Counters for host-backed prefix restore attempts and rejections."""
+    return dict(_restore_stats)
+
+
+def available_budget_bytes():
+    """Remaining VMM physical budget in bytes, or None if no cap is configured."""
+    state = budget_state()
+    if not state:
+        return None
+    try:
+        budget = int(state.get('budget_bytes', 0) or 0)
+        charged = int(state.get('charged_bytes', 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if budget <= 0:
+        return None
+    return max(0, budget - charged)
 
 
 def offloaded_block_ids():
@@ -424,6 +464,54 @@ def _block_pages(block_ids):
         for key, offsets in layout.pages_for(pairs).items():
             pages.setdefault(key, set()).update(offsets)
     return pages
+
+
+def block_bytes(block_id):
+    """Device page bytes touched by ``block_id`` across registered storages."""
+    if _arena is None or _owners is None:
+        return 0
+    try:
+        storages = _arena.residency.storages
+        pages = _block_pages([block_id])
+        return sum(len(offsets) * int(storages[key].page_bytes)
+                   for key, offsets in pages.items() if key in storages)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def unmapped_bytes_for_blocks(block_ids):
+    """Bytes of unmapped pages currently backing ``block_ids``."""
+    if _arena is None or _owners is None or not block_ids:
+        return 0
+    try:
+        storages = _arena.residency.storages
+        mapped = _arena.residency.mapped
+        pages = _block_pages(block_ids)
+        total = 0
+        for key, offsets in pages.items():
+            storage = storages.get(key)
+            if storage is None:
+                continue
+            missing = set(offsets) - set(mapped.get(key, ()))
+            total += len(missing) * int(storage.page_bytes)
+        return total
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def ensure_blocks(block_ids):
+    """Ensure physical backing for ``block_ids``; returns False on failure."""
+    if _arena is None or _owners is None or not block_ids:
+        return True
+    try:
+        wanted = {key: set() for key in _arena.residency.storages}
+        for key, offsets in _block_pages(block_ids).items():
+            if key in wanted:
+                wanted[key].update(offsets)
+        _arena.ensure(wanted)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def drop_offloaded(block_ids):
@@ -516,22 +604,32 @@ def offload_blocks(block_hashes, budget_bytes=None):
     return moved
 
 
-def restore_offloaded(block_hashes):
-    """Restore blocks whose published hash still matches the stored prefix."""
+def restore_offloaded_result(block_hashes):
+    """Restore blocks and return a structured result so callers know failures."""
     global _offload_bytes
-    if not _offload_blocks or not block_hashes:
-        return 0
     restored = 0
+    restored_blocks = []
+    failed_blocks = {}
+    stale_blocks = []
+    if not _offload_blocks or not block_hashes:
+        return {
+            "restored_bytes": 0,
+            "restored_blocks": restored_blocks,
+            "failed_blocks": failed_blocks,
+            "stale_blocks": stale_blocks,
+        }
     for block_id, current_hash in list(block_hashes.items()):
         entry = _offload_blocks.get(block_id)
         if entry is None:
             continue
         if entry['hash'] != current_hash:
             drop_offloaded([block_id])
+            stale_blocks.append(block_id)
             continue
         pairs = [pair for pair in entry['pages'] if pair in _offload_pages]
         if not pairs:
             drop_offloaded([block_id])
+            stale_blocks.append(block_id)
             continue
         # A block can be backed in only some storages. The residency contract
         # validates the whole key set, so absent storages are sent empty and
@@ -539,6 +637,7 @@ def restore_offloaded(block_hashes):
         wanted = {key: set() for key in _arena.residency.storages}
         for key, offset in pairs:
             wanted[key].add(offset)
+        _restore_stats["attempted"] += 1
         try:
             _arena.ensure(wanted)
         except Exception as error:  # noqa: BLE001
@@ -547,25 +646,42 @@ def restore_offloaded(block_hashes):
             # and made the block read back as zeros.
             attempt = _restore_failures.get(block_id, 0) + 1
             _restore_failures[block_id] = attempt
+            failed_bytes = sum(
+                _offload_pages[pair][2] for pair in pairs if pair in _offload_pages)
+            _restore_stats["failed"] += 1
+            _restore_stats["failed_bytes"] += failed_bytes
+            err_text = repr(error)[:120]
+            failed_blocks[block_id] = err_text
             print('KVCACHED_KV_RESTORE_FAILED ' + json.dumps(dict(
-                block=block_id, attempt=attempt,
-                error=repr(error)[:120])), flush=True)
+                block=block_id, attempt=attempt, error=err_text)), flush=True)
             continue
         for key, offset in pairs:
-            entry = _offload_pages.get((key, offset))
-            if entry is None:
+            page_entry = _offload_pages.get((key, offset))
+            if page_entry is None:
                 continue
-            host, host_offset, chunk = entry
+            host, host_offset, chunk = page_entry
             _arena.raw[key][offset:offset + chunk].copy_(
                 host[host_offset:host_offset + chunk])
         for key, offset in pairs:
-            entry = _offload_pages.pop((key, offset), None)
-            if entry is not None:
-                _offload_bytes -= entry[2]
-                restored += entry[2]
+            page_entry = _offload_pages.pop((key, offset), None)
+            if page_entry is not None:
+                _offload_bytes -= page_entry[2]
+                restored += page_entry[2]
         drop_offloaded([block_id])
+        restored_blocks.append(block_id)
+        _restore_stats["succeeded"] += 1
     if restored:
         print('KVCACHED_KV_RESTORE_HOST ' + json.dumps(dict(
             bytes=restored, blocks=len(_offload_blocks),
             remaining_bytes=_offload_bytes)), flush=True)
-    return restored
+    return {
+        "restored_bytes": restored,
+        "restored_blocks": restored_blocks,
+        "failed_blocks": failed_blocks,
+        "stale_blocks": stale_blocks,
+    }
+
+
+def restore_offloaded(block_hashes):
+    """Restore blocks whose published hash still matches the stored prefix."""
+    return restore_offloaded_result(block_hashes)["restored_bytes"]

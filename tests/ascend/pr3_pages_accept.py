@@ -131,7 +131,77 @@ def case_tail():
     return chunk_bytes == size and restored == size and same
 
 
-CASES = {'shared': case_shared, 'partial': case_partial, 'tail': case_tail}
+def case_quota_reject():
+    """4 MiB backup under 2 MiB quota: fail closed on hit, then restore 77."""
+    import torch
+    from kvcached.integration.vllm import native_gate
+    from kvcached.residency import BlockSpan, Layout, ResidencyOwners, Storage
+
+    space = arena()
+    raw = space.allocate(2 * PAGE)
+    space.ensure(space.residency.full())
+    raw.fill_(77)
+    torch.npu.synchronize()
+
+    layout = Layout([Storage('0', 2 * PAGE, PAGE)],
+                    [BlockSpan('0', 0, 0, 2 * PAGE, 2 * PAGE, 1)])
+    owners = ResidencyOwners(layout)
+    owners.replace({'requests': (), 'prefix': ((0, 0),)})
+    native_gate.install(space, owners)
+    try:
+        moved = native_gate.offload_blocks({0: 'h0'})
+        assert moved == 2 * PAGE, f'expected 4 MiB offload, got {moved}'
+
+        quota_bytes = PAGE
+        orig_ensure = space.residency.ensure
+
+        def capped_ensure(desired):
+            extra = sum(
+                len(set(offsets) - set(space.residency.mapped.get(k, ())))
+                * space.residency.storages[k].page_bytes
+                for k, offsets in desired.items()
+            )
+            mapped_now = space.residency.status()['mapped_bytes']
+            if mapped_now + extra > quota_bytes:
+                raise RuntimeError(
+                    f'capacity_exhausted: quota={quota_bytes} need={mapped_now + extra}')
+            return orig_ensure(desired)
+
+        space.residency.ensure = capped_ensure
+        rejected = native_gate.restore_offloaded_result({0: 'h0'})
+        rejected_ok = (
+            rejected['restored_bytes'] == 0
+            and 0 in rejected['failed_blocks']
+            and 0 in native_gate.offloaded_block_ids()
+            and space.residency.status()['mapped_bytes'] == 0
+        )
+
+        # Recompute/mapping within the 2 MiB quota still fits on a single page.
+        page0_ok = bool(native_gate.ensure_blocks([]))
+        orig_ensure({'0': {0}})
+        torch.npu.synchronize()
+        space.residency.reclaim({'0': set()})
+
+        # Once the quota relaxes to 4 MiB, the preserved host copy restores 77.
+        space.residency.ensure = orig_ensure
+        restored = native_gate.restore_offloaded_result({0: 'h0'})
+        torch.npu.synchronize()
+        data_ok = bool((raw == 77).all().item())
+        emit('quota_reject', rejected=rejected, restored=restored,
+             rejected_ok=rejected_ok, page0_ok=page0_ok, data_ok=data_ok)
+        return (rejected_ok and page0_ok and restored['restored_bytes'] == 2 * PAGE
+                and not restored['failed_blocks'] and data_ok)
+    finally:
+        native_gate.drop_offloaded([0])
+        native_gate.clear()
+
+
+CASES = {
+    'shared': case_shared,
+    'partial': case_partial,
+    'tail': case_tail,
+    'quota_reject': case_quota_reject,
+}
 
 
 def main():
