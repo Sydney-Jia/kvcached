@@ -11,13 +11,15 @@ the prefix blocks whose pages retirement is allowed to release.
 
 import json
 import os
+import weakref
 
 _arena = None
 _owners = None
+_worker = None
 
 
-def install(arena, owners):
-    global _arena, _owners
+def install(arena, owners, worker=None):
+    global _arena, _owners, _worker
     if owners is None:
         # A worker registers before reshape publishes the owner table would
         # keep a permanent None here, and every idle reclaim would return 0
@@ -25,17 +27,27 @@ def install(arena, owners):
         raise ValueError('Native gate requires a validated owner table')
     _arena = arena
     _owners = owners
+    _worker = weakref.ref(worker) if worker is not None else None
     return _arena
 
 
 def clear():
-    global _arena, _owners
+    global _arena, _owners, _worker
     _arena = None
     _owners = None
+    _worker = None
 
 
 def installed():
     return _arena is not None and _owners is not None
+
+
+def local_worker():
+    """Use the same rank-local idle protocol with or without an executor RPC."""
+    worker = _worker() if _worker is not None else None
+    if worker is None:
+        raise RuntimeError("No live Ascend worker registered for the native gate")
+    return worker
 
 
 def pressure(threshold=None):
@@ -50,30 +62,24 @@ def pressure(threshold=None):
             threshold = 0.8
     if threshold <= 0:
         return True
-    try:
-        state = _arena.operations.physical_budget_state()
-        budget = int(state.get('budget_bytes', 0) or 0)
-        charged = int(state.get('charged_bytes', 0) or 0)
-    except Exception:
-        return True
+    state = _arena.operations.physical_budget_state()
+    budget = int(state['budget_bytes'])
+    charged = int(state['charged_bytes'])
     return budget <= 0 or charged >= budget * threshold
 
 
-def reclaim_idle():
+def reclaim_idle(target_bytes=None):
     """Fence and retire unowned pages at an idle scheduling point.
 
-    Only the scheduler's empty step may call this: the physical transition
-    waits for in-flight work, which is free when nothing was scheduled.
+    Called on an empty step or after the final synchronous output.
+    A wake reserve bounds retirement by the driver-reported deficit.
     """
-    if _arena is None or _owners is None:
-        return 0
-    try:
-        reclaimed = int(
-            _arena.transition(_owners.required_pages())['reclaimed_bytes'])
-    except Exception as error:
-        print('KVCACHED_NATIVE_IDLE_RECLAIM_FAILED ' + repr(error)[:200],
-              flush=True)
-        return 0
+    if not installed():
+        raise RuntimeError("Native gate is not installed")
+    # An idle snapshot may include new copy destinations. Growth belongs to
+    # execute_model's normal ensure/retry path, never to idle retirement.
+    required = _owners.required_pages()
+    reclaimed = _arena.reclaim(required, target_bytes)
     if reclaimed:
         # Without this line a dead retirement path is indistinguishable from a
         # ledger that simply had nothing to retire.

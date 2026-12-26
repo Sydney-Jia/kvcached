@@ -72,6 +72,49 @@ therefore retains prefix-cache owners instead of silently treating every
 zero-reference native block as disposable. Physical page sharing and retained
 prefixes can limit reclamation even when most request slots are free.
 
+## Idle retirement with the Ascend gate
+
+Use synchronous execution with `KVCACHED_NATIVE_GATE=1`,
+`KVCACHED_NATIVE_LAZY_STORAGE=1`, `KVCACHED_NATIVE_CAPACITY=0` and
+`KVCACHED_NATIVE_RETIRE_ASYNC=0`. In this mode startup reserves the native
+geometry and maps storage on demand. Use the native single-process executor
+for TP1 or the native multiprocess executor for TP ranks.
+
+The scheduler sends the upcoming empty batch's ownership to the worker before
+retirement. The worker checks the last execution epoch, applies the new owners
+and fences before returning unowned pages. Execution alone advances the epoch
+and maps any missing pages. If pressure persists, the scheduler may evict one
+bounded batch of cold prefixes and refresh ownership once in the same epoch.
+Missing, stale or failed rank responses stop the step.
+
+By default the gate uses `KVCACHED_NATIVE_IDLE_RECLAIM_UTILIZATION` (0.8).
+Set `KVCACHED_NATIVE_DRAIN_ON_FINISH=1` **before engine startup** to also
+retire all unowned pages after the last synchronous output. Offline engines
+may stop stepping immediately. The gate keeps the finished IDs and execution
+epoch intact for the next batch. Deferred frees and cancellations can still
+require a normal cleanup step. Synchronous retirement adds final-token latency.
+
+For a co-located sleeping peer, leave drain off and set
+`KVCACHED_NATIVE_WAKE_RESERVE_BYTES` to a per-device free-memory target
+(default 0). Size it from the peer's actual remap bytes plus headroom.
+Once per final output (or pending cleanup), the worker samples driver
+free memory and retires the deficit rounded up to whole unowned pages.
+Ledger pressure or an explicit drain still requests full retirement.
+`KVCACHED_NATIVE_WAKE_RESERVE` reports the sampled deficit recovery and
+remaining shortfall. Live and cached pages can prevent reaching the target.
+This is a best-effort idle policy. It neither reserves memory against other
+processes nor schedules a wake. Pause new admissions and recheck free memory
+immediately before calling the peer's wake API.
+
+For a focused check, disable prefix caching and send one batch large enough
+to back several whole pages. Compare the last active and first cleanup epochs
+via `kvcached_native_control(action="status")`. Check `budget.required_bytes`,
+`budget.reclaimable_bytes`, `mapped_bytes` and `reclaimed_bytes_total` before
+sending another request. Repeat below the pressure threshold with the switch
+off and on, then with retained prefixes. Verify the instance ledger and
+driver readings independently on an otherwise idle device. Report unstable
+samples separately. A held control must keep its full mapping.
+
 ## Selecting the adapter
 
 The entry points are explicit, separate from the legacy automatic patch path:
@@ -154,3 +197,13 @@ The dependency-free ownership/layout/failure tests live in
 held, elastic and restored outputs, observe driver-level memory, exercise real
 graph replay, and prove another process can use returned capacity. An allocator
 counter changing alone is insufficient evidence.
+
+### Ascend native mapping granularity
+
+Set `KVCACHED_NATIVE_PAGE_MIB` before starting the native worker. The
+default is 2 MiB. The experimental values 4 and 8 group more bytes in
+each VMM mapping. Keep the same value on every rank and restart to change
+it. This leaves vLLM token blocks, the device allocation granularity and
+the legacy allocator settings unchanged. Larger mappings can reduce the
+number of map and unmap operations but retain more unused memory around
+live blocks. Check peak physical usage and wake headroom on your workload.

@@ -24,6 +24,14 @@ from kvcached.residency_cache import SparePageCache
 
 
 class NativeStorageArena:
+    @staticmethod
+    def configured_page_bytes():
+        """Ascend native VMM mapping unit, independent of vLLM token blocks."""
+        value = os.getenv("KVCACHED_NATIVE_PAGE_MIB", "2")
+        if value not in ("2", "4", "8"):
+            raise ValueError("KVCACHED_NATIVE_PAGE_MIB must be 2, 4 or 8")
+        return int(value) << 20
+
     def __init__(self, device, operations, synchronize, page_bytes=2 * 1024 * 1024,
                  *, lazy=False):
         self.device = torch.device(device)
@@ -165,6 +173,16 @@ class NativeStorageArena:
             return self._timed('ensure_with_relief', ensure_with_allocator_relief,
                 self.residency, desired, self._release_unused_allocator,
                 self._allocator_snapshot, self._report_capacity_relief)
+
+    def reclaim(self, required, target_bytes=None):
+        """Retire unowned pages up to a page-rounded target, or all by default."""
+        with self._lock:
+            eligible = None
+            if target_bytes is not None:
+                if target_bytes <= 0:
+                    return 0
+                eligible = self._select_retire_chunk(required, target_bytes)
+            return self._timed('reclaim', self.residency.reclaim, required, eligible)
 
     def prefetch(self, desired):
         """Map pages only; never fenced, never initialized, never retired."""
