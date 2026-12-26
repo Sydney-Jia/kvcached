@@ -756,7 +756,287 @@ class NativeResidencyScheduler(Scheduler):
             return
         self._valve_refreshes = getattr(self, '_valve_refreshes', 0) + 1
 
+    def _install_physical_block_pool_cap(self):
+        if getattr(self, '_phys_pool_cap_installed', False):
+            return
+        if not native_gate.installed():
+            return
+        try:
+            pool = self.kv_cache_manager.block_pool
+        except Exception:
+            try:
+                pool = self.kv_cache_manager.coordinator.block_pool
+            except Exception:
+                return
+        if getattr(pool, '_kvc_phys_cap_wrapped', False):
+            self._phys_pool_cap_installed = True
+            return
+        total_blocks = max(1, int(getattr(pool, 'num_gpu_blocks', 0) or 0))
+        if total_blocks < 100:
+            self._phys_pool_cap_installed = True
+            return
+        kv_bytes = 0
+        try:
+            kv_bytes = int(getattr(self.vllm_config.cache_config, 'kv_cache_memory_bytes', 0) or 0)
+        except Exception:
+            pass
+        bytes_per_block = max(1 << 20, kv_bytes // total_blocks) if kv_bytes > 0 else (64 << 20)
+        margin_bytes = int(os.getenv('KVCACHED_NATIVE_POOL_MARGIN_MB', '768')) << 20
+        orig_free = pool.get_num_free_blocks
+        orig_reset = pool.reset_prefix_cache
+        orig_usage = pool.get_usage
+        pool._kvc_bypass_phys_cap = False
+        pool._kvc_phys_cap_wrapped = True
+        pool._kvc_cap_logged = False
+
+        def _capped_get_num_free_blocks():
+            logical_free = orig_free()
+            if pool._kvc_bypass_phys_cap:
+                return logical_free
+            snap = native_gate.physical_budget_snapshot()
+            if snap is None:
+                return logical_free
+            budget, charged, inst_charged = snap
+            peer_charged = max(0, charged - inst_charged)
+            eff_margin = (3072 << 20) if budget < (25 << 30) else margin_bytes
+            my_budget = max(0, budget - peer_charged - eff_margin)
+            max_phys_blocks = my_budget // bytes_per_block
+            active_blocks = max(0, (total_blocks - 1) - logical_free)
+            phys_free = max(0, max_phys_blocks - active_blocks)
+            if phys_free < logical_free:
+                if not pool._kvc_cap_logged:
+                    pool._kvc_cap_logged = True
+                    print('KVCACHED_PHYSICAL_POOL_CAP ' + json.dumps(dict(
+                        logical_free=logical_free, phys_free=phys_free,
+                        active_blocks=active_blocks, max_phys_blocks=max_phys_blocks,
+                        my_budget_mb=round(my_budget / (1 << 20), 1),
+                        bpb_mb=round(bytes_per_block / (1 << 20), 2),
+                    )), flush=True)
+                return phys_free
+            return logical_free
+
+        def _wrapped_reset_prefix_cache(*a, **kw):
+            pool._kvc_bypass_phys_cap = True
+            try:
+                res = orig_reset(*a, **kw)
+            finally:
+                pool._kvc_bypass_phys_cap = False
+            if res:
+                try:
+                    reclaimed = native_gate.reclaim_idle()
+                    if reclaimed:
+                        print(f'KVCACHED_NATIVE_RESET_RECLAIM reclaimed_bytes={reclaimed}', flush=True)
+                except Exception:
+                    pass
+            return res
+
+        def _wrapped_get_usage():
+            pool._kvc_bypass_phys_cap = True
+            try:
+                return orig_usage()
+            finally:
+                pool._kvc_bypass_phys_cap = False
+
+        pool.get_num_free_blocks = _capped_get_num_free_blocks
+        pool.reset_prefix_cache = _wrapped_reset_prefix_cache
+        pool.get_usage = _wrapped_get_usage
+
+        if hasattr(self.kv_cache_manager, 'allocate_slots') and not getattr(self.kv_cache_manager, '_kvc_step_phys_guard', False):
+            orig_alloc_slots = self.kv_cache_manager.allocate_slots
+            torch_floor = int(os.getenv('KVCACHED_NATIVE_TORCH_FLOOR_BYTES', str(1536 << 20)))
+            step_margin = int(os.getenv('KVCACHED_NATIVE_STEP_GUARD_MARGIN_MB', '512')) << 20
+
+            def _compute_step_room():
+                snap = native_gate.physical_budget_snapshot()
+                free_now = native_gate.device_free_bytes()
+                eff_sm = (3072 << 20) if (snap is not None and snap[0] < (25 << 30)) else step_margin
+                ledger_room = max(0, snap[0] - snap[1] - eff_sm) if snap is not None else (1 << 60)
+                device_room = max(0, free_now - torch_floor - step_margin) if free_now is not None else (1 << 60)
+                return min(ledger_room, device_room), ledger_room, device_room
+
+            def _phys_guarded_allocate_slots(request, *a, _orig=orig_alloc_slots, **kw):
+                new_blocks = _orig(request, *a, **kw)
+                if new_blocks is None or not native_gate.installed():
+                    return new_blocks
+                running_ids = {getattr(r, 'request_id', None) for r in (getattr(self, 'running', None) or ())}
+                req_id = getattr(request, 'request_id', None)
+                block_ids = self._extract_block_ids(new_blocks)
+                if not block_ids:
+                    return new_blocks
+                step_ids = getattr(self, '_step_alloc_block_ids', None)
+                if step_ids is None:
+                    step_ids = self._step_alloc_block_ids = set()
+                if req_id in running_ids:
+                    step_ids.update(block_ids)
+                    return new_blocks
+                cand_ids = step_ids | set(block_ids)
+                needed = native_gate.unmapped_bytes_for_blocks(cand_ids)
+                if needed <= 0:
+                    step_ids.update(block_ids)
+                    return new_blocks
+                room, ledger_room, device_room = _compute_step_room()
+                if needed > room:
+                    try:
+                        self._release_cold_prefix(limit=64)
+                        native_gate.reclaim_idle()
+                    except Exception:
+                        pass
+                    needed = native_gate.unmapped_bytes_for_blocks(cand_ids)
+                    room, ledger_room, device_room = _compute_step_room()
+                if needed > room:
+                    try:
+                        self.kv_cache_manager.free(request)
+                    except Exception:
+                        pass
+                    self._step_phys_deferred = getattr(self, '_step_phys_deferred', 0) + 1
+                    if self._step_phys_deferred <= 5 or self._step_phys_deferred % 50 == 0:
+                        print('KVCACHED_STEP_PHYS_GUARD ' + json.dumps(dict(
+                            deferred=self._step_phys_deferred,
+                            needed_mb=round(needed / (1 << 20), 1),
+                            room_mb=round(room / (1 << 20), 1),
+                            ledger_room_mb=round(ledger_room / (1 << 20), 1),
+                            device_room_mb=round(device_room / (1 << 20), 1),
+                            cand_blocks=len(cand_ids),
+                        )), flush=True)
+                    return None
+                step_ids.update(block_ids)
+                return new_blocks
+
+            self.kv_cache_manager.allocate_slots = _phys_guarded_allocate_slots
+            self.kv_cache_manager._kvc_step_phys_guard = True
+
+        self._phys_pool_cap_installed = True
+        print('KVCACHED_PHYSICAL_POOL_CAP_INSTALLED ' + json.dumps(dict(
+            total_blocks=total_blocks, bytes_per_block=bytes_per_block, margin_bytes=margin_bytes
+        )), flush=True)
+
+    def _preempt_if_over_phys_budget(self):
+        if not getattr(self, '_phys_pool_cap_installed', False) or not native_gate.installed():
+            return
+        running = getattr(self, 'running', None)
+        if not running or len(running) <= 1:
+            return
+        # Safe pre-schedule preemption when a peer shrink request needs more free HBM than cold eviction yielded
+        shrink = native_gate.shrink_request()
+        if shrink is not None:
+            try:
+                free_target = int(shrink.get('free_bytes') or 0)
+            except (TypeError, ValueError):
+                free_target = 0
+            free_now = native_gate.device_free_bytes()
+            if free_target > 0 and free_now is not None and free_now < free_target:
+                try:
+                    self._release_cold_prefix(limit=64)
+                    native_gate.reclaim_idle()
+                    free_now = native_gate.device_free_bytes()
+                except Exception:
+                    pass
+                if free_now is not None and free_now < free_target:
+                    preempted = 0
+                    while len(running) > 1 and preempted < 2:
+                        victim = running[-1]
+                        try:
+                            if hasattr(self, '_request_blocks_can_be_freed') and not self._request_blocks_can_be_freed(victim):
+                                break
+                            running.pop()
+                            self._preempt_request(
+                                victim, time.time(),
+                                drop_stale_output=getattr(self, 'requires_kv_delivery', False))
+                            preempted += 1
+                        except Exception:
+                            break
+                    if preempted > 0:
+                        try:
+                            self._release_cold_prefix(limit=64)
+                            native_gate.reclaim_idle()
+                        except Exception:
+                            pass
+                        print('KVCACHED_PRESCHED_SHRINK_PREEMPT ' + json.dumps(dict(
+                            preempted=preempted, running_left=len(running),
+                            free_bytes=native_gate.device_free_bytes(),
+                            free_target=free_target)), flush=True)
+                    return
+        snap = native_gate.physical_budget_snapshot()
+        if snap is None:
+            return
+        try:
+            pool = self.kv_cache_manager.block_pool
+        except Exception:
+            try:
+                pool = self.kv_cache_manager.coordinator.block_pool
+            except Exception:
+                return
+        total_blocks = max(1, int(getattr(pool, 'num_gpu_blocks', 0) or 0))
+        if total_blocks < 100:
+            return
+        kv_bytes = int(getattr(self.vllm_config.cache_config, 'kv_cache_memory_bytes', 0) or 0)
+        bpb = max(1 << 20, kv_bytes // total_blocks) if kv_bytes > 0 else (64 << 20)
+        margin = int(os.getenv('KVCACHED_NATIVE_POOL_MARGIN_MB', '768')) << 20
+        budget, charged, inst_charged = snap
+        peer_charged = max(0, charged - inst_charged)
+        eff_m = (3072 << 20) if budget < (25 << 30) else margin
+        my_budget = max(0, budget - peer_charged - eff_m)
+        max_phys_blocks = my_budget // bpb
+        pool._kvc_bypass_phys_cap = True
+        try:
+            logical_free = pool.get_num_free_blocks()
+        finally:
+            pool._kvc_bypass_phys_cap = False
+        active_blocks = max(0, (total_blocks - 1) - logical_free)
+        if active_blocks <= max_phys_blocks:
+            return
+        preempted = 0
+        while len(running) > 1 and active_blocks > max_phys_blocks and preempted < 8:
+            victim = running[-1]
+            try:
+                if hasattr(self, '_request_blocks_can_be_freed') and not self._request_blocks_can_be_freed(victim):
+                    break
+                running.pop()
+                self._preempt_request(
+                    victim, time.time(),
+                    drop_stale_output=getattr(self, 'requires_kv_delivery', False))
+                preempted += 1
+            except Exception:
+                break
+            pool._kvc_bypass_phys_cap = True
+            try:
+                logical_free = pool.get_num_free_blocks()
+            finally:
+                pool._kvc_bypass_phys_cap = False
+            active_blocks = max(0, (total_blocks - 1) - logical_free)
+        if preempted > 0:
+            try:
+                self._release_cold_prefix(limit=64)
+                native_gate.reclaim_idle()
+            except Exception:
+                pass
+            print('KVCACHED_PHYS_BUDGET_PREEMPT ' + json.dumps(dict(
+                preempted=preempted, active_blocks=active_blocks,
+                max_phys_blocks=max_phys_blocks, running_left=len(running),
+            )), flush=True)
+
     def schedule(self, *args, **kwargs):
+        self._install_physical_block_pool_cap()
+        self._step_alloc_block_ids = set()
+        if getattr(self, '_phys_pool_cap_installed', False):
+            _snap = native_gate.physical_budget_snapshot()
+            if _snap is not None:
+                _reclaim_th = (3584 << 20) if _snap[0] < (25 << 30) else (1536 << 20)
+                if (self.waiting or self.running) and (_snap[0] - _snap[1]) < _reclaim_th:
+                    try:
+                        self._release_cold_prefix(limit=64)
+                        native_gate.reclaim_idle()
+                    except Exception:
+                        pass
+                    _snap = native_gate.physical_budget_snapshot() or _snap
+                # Native MRv2-safe admission valve: pause new admissions when physical headroom < 2.5 GiB
+                _cfg_max = getattr(self, '_configured_max_num_seqs', None)
+                if _cfg_max is not None and hasattr(self, 'max_num_active_reqs'):
+                    _valve_th = (2560 << 20) if _snap[0] < (25 << 30) else (1536 << 20)
+                    if (_snap[0] - _snap[1]) < _valve_th:
+                        self.max_num_active_reqs = max(1, len(getattr(self, 'running', ())))
+                    else:
+                        self.max_num_active_reqs = _cfg_max
         _sched_t0 = time.perf_counter()
         self._shrink_preempted_this_step = False
         self._reorder_waiting_for_hot_admit()

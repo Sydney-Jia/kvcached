@@ -29,6 +29,15 @@ def install(arena, owners):
     _arena = arena
     _owners = owners
     _active_phys_cache = None
+    try:
+        d = os.getenv("KVCACHED_NATIVE_HANDOFF_DIR", "")
+        if d:
+            os.makedirs(d, exist_ok=True)
+            dig = hashlib.sha1(_device_key().encode()).hexdigest()[:12]
+            with open(os.path.join(d, "device_digest"), "w", encoding="utf-8") as _df:
+                _df.write(dig)
+    except Exception:
+        pass
     return _arena
 
 
@@ -313,8 +322,14 @@ def ack_shrink(generation, mapped_bytes, free_bytes=None):
     try:
         payload = dict(ts=time.time(), role=role(), generation=int(generation),
                        mapped_bytes=int(mapped_bytes))
-        if free_bytes is None:
-            free_bytes = device_free_bytes()
+        try:
+            import torch
+            if hasattr(torch, "npu"):
+                torch.npu.empty_cache()
+        except Exception:
+            pass
+        _fb = device_free_bytes()
+        free_bytes = _fb if free_bytes is None else max(int(free_bytes), int(_fb or 0))
         if free_bytes is not None:
             payload['free_bytes'] = int(free_bytes)
         _write_json(_shrink_path() + '.ack', payload)
@@ -759,3 +774,17 @@ def restore_offloaded_result(block_hashes):
 def restore_offloaded(block_hashes):
     """Restore blocks whose published hash still matches the stored prefix."""
     return restore_offloaded_result(block_hashes)["restored_bytes"]
+
+def physical_budget_snapshot():
+    if _arena is None:
+        return None
+    try:
+        state = _arena.operations.physical_budget_state()
+        budget = int(state.get('budget_bytes', 0) or 0)
+        charged = int(state.get('charged_bytes', 0) or 0)
+        inst = int(state.get('instance_charged_bytes', 0) or 0)
+        if budget <= 0:
+            return None
+        return budget, charged, inst
+    except Exception:
+        return None
