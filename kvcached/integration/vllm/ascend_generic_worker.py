@@ -135,6 +135,7 @@ class NativeElasticWorker(NPUWorker):
         print('KVCACHED_NATIVE_ALLOCATOR_HANDOFF ' + json.dumps(
             dict(rank=self.rank, before=before, after=after)), flush=True)
         arena = NativeStorageArena(self.device, vmm_ops, self._residency_fence,
+                                   page_bytes=NativeStorageArena.configured_page_bytes(),
                                    lazy=self.native_elastic)
         allocate = attn_utils._allocate_kv_cache
         reshape = attn_utils._reshape_kv_cache_v2
@@ -205,7 +206,7 @@ class NativeElasticWorker(NPUWorker):
             # Register only after reshape published the owner table: an earlier
             # registration captures None and turns idle retirement into a
             # silent no-op that still reports success.
-            native_gate.install(arena, self.native_owners)
+            native_gate.install(arena, self.native_owners, self)
         self.model_runner.prepare_dummy_attn = prepare_owned_dummy
         torch.npu.synchronize()
         print('KVCACHED_GENERIC_LAYOUT ' + json.dumps(self._native_status()), flush=True)
@@ -284,12 +285,8 @@ class NativeElasticWorker(NPUWorker):
         torch.npu.synchronize()
         self._trace_residency('fence-complete')
 
-    def _execute_with_residency(self, scheduler_output):
-        self._trace_residency('step-enter',
-                              scheduled_tokens=scheduler_output.total_num_scheduled_tokens)
-        if self.native_arena is None:
-            raise RuntimeError("Native residency is not initialized")
-        snapshot = getattr(scheduler_output, 'kvcached_ownership', None)
+    def _apply_ownership(self, snapshot):
+        """Validate before either idle retirement or execution advances state."""
         layout = self.native_owners.layout
         if snapshot is None or snapshot.version != 1:
             raise ValueError("Missing native ownership: select NativeResidencyScheduler and check executor transport")
@@ -297,6 +294,14 @@ class NativeElasticWorker(NPUWorker):
                 or set(layout.block_counts.values()) != {snapshot.num_blocks}):
             raise ValueError("Native ownership epoch or layout identity changed")
         self.native_owners.replace({**snapshot.owners, 'runtime-dummy': (), 'admission': ()})
+
+    def _execute_with_residency(self, scheduler_output):
+        self._trace_residency('step-enter',
+                              scheduled_tokens=scheduler_output.total_num_scheduled_tokens)
+        if self.native_arena is None:
+            raise RuntimeError("Native residency is not initialized")
+        snapshot = getattr(scheduler_output, 'kvcached_ownership', None)
+        self._apply_ownership(snapshot)
         if self.native_mapped_revision != self.native_owners.revision:
             required = self.native_owners.required_pages()
             self._trace_residency('ensure-enter')
@@ -415,8 +420,8 @@ class NativeElasticWorker(NPUWorker):
         unowned pages and wait briefly for the peer's release instead.
         """
         if native_gate.installed():
-            # Gated elastic mode never fences here: growth maps the pages this
-            # step requires, retirement happens at the scheduler's idle points.
+            # Normal growth never fences. Only a capacity rejection can
+            # request a synchronous release on the busy path.
             wait_s = float(os.getenv('KVCACHED_NATIVE_ENSURE_WAIT_S', '60'))
             deadline = time.monotonic() + max(0.0, wait_s)
             reclaimed = False
@@ -424,19 +429,17 @@ class NativeElasticWorker(NPUWorker):
                 try:
                     return self.native_arena.ensure(required)
                 except (MemoryError, RuntimeError) as error:
-                    if (not is_capacity_rejection(error)
+                    if (self.native_arena.residency.poisoned
+                            or not is_capacity_rejection(error)
                             or time.monotonic() >= deadline):
                         raise
                     if not reclaimed:
                         # The scheduler evicts cold prefixes under pressure;
                         # their pages are still mapped. One synchronous
-                        # transition turns that eviction into real capacity,
+                        # reclaim turns that eviction into real capacity,
                         # which is much cheaper than waiting for a peer.
                         reclaimed = True
-                        try:
-                            self.native_arena.transition(required)
-                        except Exception:
-                            pass
+                        self.native_arena.reclaim(required)
                         continue
                     time.sleep(0.2)
         try:
@@ -483,34 +486,52 @@ class NativeElasticWorker(NPUWorker):
             return True
         return charged >= budget * threshold
 
-    def kvcached_native_gate(self, action='idle'):
-        """Rank-local gate hook for a multi-process scheduler.
-
-        The scheduler cannot see this process's arena, so it asks each rank to
-        retire its own unowned pages at an idle or pressure point. Returns the
-        local ledger state and the bytes retired here.
-        """
-        response = dict(rank=self.rank, action=action, ok=False,
-                        pressure=False, reclaimed=0)
+    def kvcached_native_gate(self, action, epoch, snapshot=None, drain=False,
+                             reserve_bytes=0):
+        """Check the previous execution epoch before acting on the next batch."""
         arena = self.native_arena
-        if arena is None:
-            response['skipped'] = 'no-arena'
-            return response
-        if not native_gate.installed():
-            response['skipped'] = 'gate-off'
-            return response
+        result = dict(rank=self.rank, action=action, epoch=self.native_epoch,
+                      ok=False, reclaimed=0, triggered=False)
         try:
-            response['pressure'] = bool(native_gate.pressure())
-            if action == 'idle':
-                if response['pressure']:
-                    response['reclaimed'] = int(native_gate.reclaim_idle())
-            elif action != 'status':
-                response['skipped'] = 'unknown-action'
-                return response
-            response['ok'] = True
+            if (arena is None or not native_gate.installed()
+                    or native_gate.local_worker() is not self):
+                raise RuntimeError("Native gate worker mismatch")
+            if self.native_epoch != epoch or action not in ('status', 'idle'):
+                raise ValueError("Stale epoch or unknown native gate action")
+            if arena.residency.poisoned:
+                raise RuntimeError("Native residency is poisoned")
+            # A full/held control arm must stay fully resident under pressure.
+            pressure = self.native_elastic and native_gate.pressure()
+            result.update(pressure_before=pressure, pressure=pressure)
+            if type(reserve_bytes) is not int or reserve_bytes < 0:
+                raise ValueError("Invalid wake reserve")
+            if action == 'idle' and self.native_elastic:
+                deficit = 0
+                if reserve_bytes:
+                    free, total = torch.npu.mem_get_info()
+                    if reserve_bytes > total:
+                        raise ValueError("Wake reserve exceeds device memory")
+                    deficit = max(0, reserve_bytes - free)
+                    result.update(free_before=free, reserve_bytes=reserve_bytes)
+                if pressure or drain or deficit:
+                    self._apply_ownership(snapshot)
+                    result['triggered'] = True
+                    target = None if pressure or drain else deficit
+                    result['reclaimed'] = native_gate.reclaim_idle(target)
+                    result['pressure'] = native_gate.pressure()
+                if reserve_bytes:
+                    after = torch.npu.mem_get_info()[0] if result['triggered'] else free
+                    result.update(free_after=after, shortfall=max(0, reserve_bytes - after))
+                    if deficit or result['shortfall']:
+                        print('KVCACHED_NATIVE_WAKE_RESERVE ' + json.dumps(dict(
+                            rank=self.rank, epoch=epoch, reserve_bytes=reserve_bytes,
+                            free_before=free, free_after=after, reclaimed=result['reclaimed'],
+                            shortfall=result['shortfall'])), flush=True)
+            result['ok'] = True
         except Exception as error:
-            response['error'] = repr(error)[:160]
-        return response
+            result['error'] = repr(error)[:240]
+        result['poisoned'] = arena is not None and arena.residency.poisoned
+        return result
 
     def _native_status(self):
         arena = self.native_arena
@@ -586,7 +607,7 @@ class NativeElasticWorker(NPUWorker):
         reclaimed = 0
         rejection = None
         if action == 'elastic':
-            reclaimed = self.native_arena.residency.reclaim(self.native_owners.required_pages())
+            reclaimed = self.native_arena.reclaim(self.native_owners.required_pages())
             self.native_elastic = True
         elif action == 'held':
             if self.native_capacity_enabled:

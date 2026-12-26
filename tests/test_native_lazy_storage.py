@@ -5,6 +5,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace as NS
 from uuid import uuid4
+from unittest.mock import patch
 import json
 import os
 import threading
@@ -87,6 +88,44 @@ class LazyStorageTests(unittest.TestCase):
         ]
         return Arena("npu:0", memory, memory.synchronize, 16, lazy=lazy), memory
 
+    def test_native_page_configuration_is_opt_in(self):
+        with patch.dict(os.environ, {"KVCACHED_PAGE_SIZE_MB": "8"}, clear=True):
+            self.assertEqual(Arena.configured_page_bytes(), 2 << 20)
+            for size in (2, 4, 8):
+                os.environ["KVCACHED_NATIVE_PAGE_MIB"] = str(size)
+                self.assertEqual(Arena.configured_page_bytes(), size << 20)
+            for value in ("", "0", "-1", "3", "8MB", "16"):
+                os.environ["KVCACHED_NATIVE_PAGE_MIB"] = value
+                with self.assertRaisesRegex(ValueError, "KVCACHED_NATIVE_PAGE_MIB"):
+                    Arena.configured_page_bytes()
+
+    def test_native_pages_cover_shared_and_partial_blocks(self):
+        # One attention block is 3.5 MiB in the hybrid layout. A page shared
+        # with its neighbour must survive retirement of the first block.
+        block = 7 << 19
+        for mib in (2, 4, 8):
+            page = mib << 20
+            arena, memory = self.arena(True)
+            arena.page_bytes = page
+            init, create = [], []
+            memory.init_kvcached = lambda *args: init.append(args)
+            memory.create_kv_tensors = lambda *args: (
+                create.append(args) or [RawBytes(memory, 0, args[0])])
+            raw = arena.allocate(3 * block)
+            reserved = ((3 * block + page - 1) // page) * page
+            self.assertEqual((init[0][1], create[0][-1]), (page, page))
+            self.assertEqual((create[0][0], raw.stop), (reserved, 3 * block))
+            storage = arena.residency.storages["0"]
+            layout = residency.Layout([storage], [
+                residency.BlockSpan("0", 0, 0, block, block, 3)])
+            first = layout.pages_for({(0, 0)})["0"]
+            live = layout.pages_for({(0, 1)})
+            self.assertTrue(first & live["0"])
+            self.assertEqual(live["0"], set(range(block // page * page, 2 * block, page)))
+            arena.residency.mapped["0"].update(arena.residency.full()["0"])
+            chunk = arena._select_retire_chunk(live, reserved)
+            self.assertEqual(chunk["0"], set(range(0, reserved, page)) - live["0"])
+
     def test_virtual_reservation_does_not_require_full_physical_capacity(self):
         arena, memory = self.arena(True)
         raw = arena.allocate(1024 * 1024)
@@ -96,6 +135,28 @@ class LazyStorageTests(unittest.TestCase):
         arena.ensure({"0": {0}})
         self.assertEqual(memory.data[0], {0: 0})
         self.assertIs(arena.raw["0"], raw)
+
+    def test_bounded_reclaim_rounds_up_and_preserves_owned_pages(self):
+        arena, memory = self.arena(True)
+        arena.allocate(64)
+        arena.ensure({"0": {0, 16, 32, 48}})
+        required = {"0": {16}}
+        memory.data[0][16] = "retained"
+        self.assertEqual(arena.reclaim(required, 0), 0)
+        self.assertEqual(arena.reclaim(required, 17), 32)
+        self.assertEqual(arena.reclaim(required, 100), 16)
+        self.assertEqual(memory.data[0], {16: "retained"})
+
+    def test_idle_reclaim_does_not_grow_missing_pages(self):
+        arena, memory = self.arena(True)
+        arena.allocate(48)
+        arena.ensure({"0": {0, 16}})
+        memory.data[0][16] = "retained"
+        self.assertEqual(arena.reclaim({"0": {16, 32}}), 16)
+        self.assertEqual(memory.data[0], {16: "retained"})
+        self.assertEqual(arena.reclaim({"0": {16, 32}}), 0)
+        arena.ensure({"0": {16, 32}})
+        self.assertEqual(memory.data[0], {16: "retained", 32: 0})
 
     def test_lazy_page_reuse_initializes_only_new_backing(self):
         arena, memory = self.arena(True)

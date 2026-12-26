@@ -17,11 +17,17 @@ class NativeResidencyScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self._kvcached_epoch = 0
         self._native_admission = None
-        # Gate retirement runs in the worker processes. When those are the same
-        # process (in-process TP1 executor) the scheduler calls the arena
-        # directly; otherwise it asks every rank once per idle/pressure point.
+        # Only this opt-in, serialized Ascend path may drive the gate.
+        self._gate_enabled = (os.getenv('KVCACHED_NATIVE_GATE') == '1'
+                              and os.getenv('KVCACHED_NATIVE_CAPACITY') != '1')
+        self._drain_on_finish = os.getenv('KVCACHED_NATIVE_DRAIN_ON_FINISH') == '1'
+        self._finished_gate_epoch = None
+        self._wake_reserve = 0
+        if self._gate_enabled:
+            self._wake_reserve = int(os.getenv('KVCACHED_NATIVE_WAKE_RESERVE_BYTES', '0'))
+            if self._wake_reserve < 0:
+                raise ValueError('KVCACHED_NATIVE_WAKE_RESERVE_BYTES must be nonnegative')
         self._gate_rpc = None
-        self._gate_pressure = False
         try:
             # Busy-mode probe period in scheduling epochs. It must not depend
             # on the previous sample, or pressure that rises mid-decode is
@@ -30,8 +36,7 @@ class NativeResidencyScheduler(Scheduler):
                 'KVCACHED_NATIVE_GATE_PROBE_EPOCHS', '16')))
         except ValueError:
             self._gate_probe_epochs = 16
-        if (os.getenv('KVCACHED_NATIVE_GATE') == '1'
-                and os.getenv('KVCACHED_NATIVE_CAPACITY') != '1'):
+        if self._gate_enabled:
             from kvcached.integration.vllm.native_executor import executor_for
             try:
                 executor = executor_for(self.vllm_config)
@@ -75,45 +80,35 @@ class NativeResidencyScheduler(Scheduler):
             # Predicted map-only work for the next step runs on the admission's
             # prefetch thread while this step executes; it never blocks here.
             admission.pipeline_prepare()
-        if admission is None:
-            idle = not output.total_num_scheduled_tokens
+        idle = not output.total_num_scheduled_tokens
+        if self._gate_enabled and not idle:
+            # Keep the existing busy heartbeat free of device fences.
             if self._gate_rpc is not None:
-                # Multi-process ranks. An empty step retires unowned pages,
-                # which fences; a busy step only samples pressure, because a
-                # fence mid-decode is the cost the gate exists to avoid.
-                if idle:
-                    self._gate_idle()
-                    if self._gate_pressure:
-                        # Evict only after a rank actually reports pressure;
-                        # retirement above may already have brought it down.
+                if self._kvcached_epoch % self._gate_probe_epochs == 0:
+                    if self._gate_pressure_after('status'):
                         self._release_cold_prefix()
-                elif self._kvcached_epoch % self._gate_probe_epochs == 0:
-                    self._gate_status()
-                    if self._gate_pressure:
-                        self._release_cold_prefix()
-            elif native_gate.installed():
-                if idle:
-                    # Gated elastic mode maps only what a step requires, so
-                    # retirement waits for an empty scheduling point where its
-                    # fence costs nothing. Never evict on the assumption of
-                    # pressure: retiring unowned pages may be enough, and each
-                    # cold prefix eviction costs a recompute later.
-                    if native_gate.pressure():
-                        native_gate.reclaim_idle()
-                    if native_gate.pressure():
-                        # Cold prefixes still own their pages at this point.
-                        self._release_cold_prefix()
-                elif native_gate.pressure(0.9):
-                    # Near the wall with no idle point: evicting cold prefixes
-                    # is fence-free, and the worker's rejection path reclaims.
-                    self._release_cold_prefix()
+            elif native_gate.local_worker().native_elastic and native_gate.pressure(0.9):
+                self._release_cold_prefix()
+
+        # The final cleanup batch may be the last execution before the engine
+        # sleeps. Retire against this batch, including its copy/zero endpoints.
+        snapshot = self._ownership(output)
+        if self._gate_enabled and idle:
+            drain = self._drain_on_finish and bool(output.finished_req_ids) and not self.requests
+            # The peer may already have consumed the recovered memory by
+            # the time the frontend requests its cleanup step.
+            pending = (bool(output.finished_req_ids) and not self.requests
+                       and self._finished_gate_epoch != self._kvcached_epoch)
+            reserve = self._wake_reserve if pending else 0
+            pressured = self._gate_pressure_after(
+                'idle', snapshot=snapshot, drain=drain, reserve_bytes=reserve)
+            if pressured and self._release_cold_prefix():
+                # Eviction changes ownership. Complete one bounded second pass
+                # within this same epoch rather than waiting for another request.
+                snapshot = self._ownership(output)
+                self._gate_pressure_after('idle', snapshot=snapshot)
         self._kvcached_epoch += 1
-        # The pinned multiprocess executor pickles SchedulerOutput, including
-        # this side channel. Workers reject a missing/stale side channel rather
-        # than continuing with incomplete ownership after transport changes.
-        output.kvcached_ownership = snapshot_ownership(
-            self.kv_cache_manager.coordinator, output,
-            epoch=self._kvcached_epoch, decode_group=get_group_id)
+        output.kvcached_ownership = snapshot
         if (admission is not None and not output.total_num_scheduled_tokens
                 and admission.denied_allocations > denied_before):
             # The engine still processes cancellation/control between steps.
@@ -121,33 +116,48 @@ class NativeResidencyScheduler(Scheduler):
             time.sleep(0.01)
         return output
 
-    def _gate_rows(self, action):
-        """One collective gate call; an unreachable rank is reported, not fatal."""
-        try:
-            rows = self._gate_rpc('kvcached_native_gate',
-                                  kwargs={'action': action})
-        except Exception as error:
-            print('KVCACHED_NATIVE_GATE_FAILED ' + repr(error)[:160], flush=True)
-            return []
-        return [row for row in (rows or []) if isinstance(row, dict)]
+    def _ownership(self, output):
+        return snapshot_ownership(
+            self.kv_cache_manager.coordinator, output,
+            epoch=self._kvcached_epoch + 1, decode_group=get_group_id)
 
-    def _gate_status(self):
-        """Sample per-rank pressure only; never fences and never retires."""
-        self._gate_pressure = any(
-            row.get('pressure') for row in self._gate_rows('status'))
+    def _gate_pressure_after(self, action, **options):
+        """Never interpret a failed, missing or stale rank as low pressure."""
+        kwargs = dict(action=action, epoch=self._kvcached_epoch, **options)
+        if self._gate_rpc is None:
+            rows = [native_gate.local_worker().kvcached_native_gate(**kwargs)]
+        else:
+            rows = self._gate_rpc('kvcached_native_gate', kwargs=kwargs)
+        expected = set(range(self.vllm_config.parallel_config.world_size))
+        if not isinstance(rows, (list, tuple)) or len(rows) != len(expected):
+            raise RuntimeError("Incomplete native gate response")
+        for row in rows:
+            if (not isinstance(row, dict) or type(row.get('rank')) is not int
+                    or row['rank'] not in expected or row.get('ok') is not True
+                    or row.get('action') != action or type(row.get('epoch')) is not int
+                    or row['epoch'] != self._kvcached_epoch
+                    or row.get('poisoned') is not False or type(row.get('pressure')) is not bool):
+                raise RuntimeError(f"Invalid native gate response: {row!r}")
+            expected.remove(row['rank'])
+        return any(row['pressure'] for row in rows)
 
-    def _gate_idle(self):
-        """Ask every rank to retire unowned pages if its ledger is tight."""
-        rows = self._gate_rows('idle')
-        self._gate_pressure = any(row.get('pressure') for row in rows)
-        return sum(int(row.get('reclaimed') or 0) for row in rows)
+    @staticmethod
+    def _iter_free_queue_blocks(queue):
+        head = getattr(queue, 'fake_free_list_head', None)
+        tail = getattr(queue, 'fake_free_list_tail', None)
+        if head is None or tail is None:
+            yield from queue.get_all_free_blocks()
+            return
+        node = head.next_free_block
+        while node is not None and node is not tail:
+            yield node
+            node = node.next_free_block
 
     def _release_cold_prefix(self):
         """Evict the oldest idle prefix blocks while the ledger is tight.
 
-        Only called at an empty scheduling point; the pages become unowned, so
-        the idle retirement that follows can release them. Never touches active
-        blocks, reuse watchers or hash aliases.
+        Finish selecting before modifying the queue. This is also called
+        during busy pressure probes, where no physical retirement is allowed.
         """
         try:
             limit = int(os.getenv('KVCACHED_NATIVE_IDLE_PREFIX_EVICT', '8'))
@@ -157,19 +167,8 @@ class NativeResidencyScheduler(Scheduler):
             return 0
         pool = self.kv_cache_manager.coordinator.block_pool
         aliases = pool.cached_block_hashes_by_block
-        queue = pool.free_block_queue
-        head = getattr(queue, 'fake_free_list_head', None)
-        tail = getattr(queue, 'fake_free_list_tail', None)
-        if head is None or tail is None:
-            nodes = queue.get_all_free_blocks()
-        else:
-            nodes = []
-            node = head.next_free_block
-            while node is not None and node is not tail:
-                nodes.append(node)
-                node = node.next_free_block
         selected = set()
-        for node in nodes:
+        for node in self._iter_free_queue_blocks(pool.free_block_queue):
             if (not node.is_null and node.ref_cnt == 0
                     and node.block_id not in pool._reuse_watchers
                     and (node.block_hash is not None
@@ -188,6 +187,18 @@ class NativeResidencyScheduler(Scheduler):
             # Includes the last request: idle engines must return cold capacity
             # without needing another inference request to trigger maintenance.
             self._native_admission.reconcile()
+        elif (self._gate_enabled and (self._wake_reserve or self._drain_on_finish)
+              and not self.requests and self.finished_req_ids
+              and not getattr(self, 'deferred_frees', None)):
+            # Offline engines can stop stepping here. The synchronous runner
+            # completed this batch. No future zero/copy destinations have been
+            # scheduled yet. Preserve pending IDs and the next execution epoch.
+            from types import SimpleNamespace
+            idle = SimpleNamespace(new_block_ids_to_zero=(), kv_cache_block_copies=())
+            self._gate_pressure_after(
+                'idle', snapshot=self._ownership(idle), drain=self._drain_on_finish,
+                reserve_bytes=self._wake_reserve)
+            self._finished_gate_epoch = self._kvcached_epoch
         return result
 
     def finish_requests(self, *args, **kwargs):

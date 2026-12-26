@@ -74,14 +74,17 @@ def snapshot_ownership(coordinator, output, *, epoch: int,
     for index, block in enumerate(blocks):
         if block.block_id != index:
             raise ValueError("Native block identity is not indexed by pool position")
-        hashes = set(aliases.get(index, ()))
-        if block.block_hash is not None:
-            hashes.add(block.block_hash)
-        for key in hashes:
-            add("prefix", decode_group(key), index)
+        # Most blocks have no hash. The destination set already deduplicates
+        # aliases, so avoid allocating a temporary set for every pool entry.
+        primary = block.block_hash
+        if primary is not None:
+            add("prefix", decode_group(primary), index)
+        for key in aliases.get(index, ()):
+            if key != primary:
+                add("prefix", decode_group(key), index)
         if block.is_null:
             all_groups("null", index)
-        elif block.ref_cnt > attributed[index]:
+        elif block.ref_cnt > attributed.get(index, 0):
             # Native manager pins (e.g. CoW staging) do not always belong to a
             # request table. Retain all possible views until native unpinning.
             all_groups("native-pins", index)

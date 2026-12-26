@@ -31,6 +31,7 @@ def main():
         "test_native_admission_runtime",
         "test_native_capacity_worker",
         "test_native_capacity_executor",
+        "test_native_gate",
         "test_native_lazy_storage",
         "test_native_budget_control",
     ]
@@ -53,6 +54,7 @@ def main():
         for name in (
             "native_admission",
             "native_executor",
+            "native_gate",
             "native_scheduler",
             "native_storage",
             "native_residency",
