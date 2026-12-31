@@ -272,9 +272,27 @@ class NativeStorageArena:
 
     def ensure(self, desired):
         with self._lock:
-            return self._timed('ensure_with_relief', ensure_with_allocator_relief,
-                self.residency, desired, self._release_unused_allocator,
-                self._allocator_snapshot, self._report_capacity_relief)
+            if self.retire_async:
+                validated = self.residency._validate(desired)
+                self._remember_target(validated)
+            try:
+                return self._timed('ensure_with_relief', ensure_with_allocator_relief,
+                    self.residency, desired, self._release_unused_allocator,
+                    self._allocator_snapshot, self._report_capacity_relief)
+            except (MemoryError, RuntimeError) as err:
+                if not self.retire_async or self.residency.poisoned:
+                    raise
+                if isinstance(err, RuntimeError) and 'capacity_exhausted' not in str(err):
+                    raise
+                # Under async retirement, unowned pages may still be awaiting
+                # background drain; reclaim them now and retry once before failing.
+                reclaimed = self._timed('ensure_reclaim_fallback',
+                                        self.residency.reclaim, desired)
+                if reclaimed <= 0:
+                    raise
+                return self._timed('ensure_with_relief', ensure_with_allocator_relief,
+                    self.residency, desired, self._release_unused_allocator,
+                    self._allocator_snapshot, self._report_capacity_relief)
 
     def prefetch(self, desired):
         """Map pages only; never fenced, never initialized, never retired."""
@@ -403,6 +421,9 @@ class NativeStorageArena:
         return budget > 0 and charged <= budget * target
 
     def _retire_once(self):
+        # Phase A (under lock, <0.1ms): select bounded chunk and stamp a non-blocking
+        # device event so we never hold self._lock across NPU stream synchronization.
+        fence_event = None
         with self._lock:
             if self._latest_required is None:
                 return 0
@@ -410,10 +431,33 @@ class NativeStorageArena:
             chunk = self._select_retire_chunk(target, self.retire_batch_bytes)
             if not any(chunk.values()):
                 return 0
-            started = time.perf_counter_ns()
+            if (hasattr(torch, 'npu')
+                    and callable(getattr(torch.npu, 'is_available', None))
+                    and torch.npu.is_available()):
+                try:
+                    fence_event = torch.npu.Event()
+                    fence_event.record()
+                except Exception:
+                    fence_event = None
+
+        # Phase B (OUTSIDE lock): wait for prior device kernels without blocking ensure()/grow().
+        started = time.perf_counter_ns()
+        if fence_event is not None:
+            fence_event.synchronize()
+        else:
+            self.residency.synchronize()
+
+        # Phase C (short lock): re-read _protected_target() so any page claimed during
+        # Phase B is automatically preserved, then unmap without re-fencing.
+        with self._lock:
+            if self._latest_required is None:
+                return 0
+            fresh_target = self._protected_target()
             reclaimed = self._timed('retire_async', self.residency.reclaim,
-                                    target, chunk)
+                                    fresh_target, chunk, already_fenced=True)
             self._last_retire_ns = time.perf_counter_ns() - started
+        if reclaimed <= 0:
+            return 0
         self.retire_chunks += 1
         self.retired_bytes_async += int(reclaimed)
         now = time.monotonic()

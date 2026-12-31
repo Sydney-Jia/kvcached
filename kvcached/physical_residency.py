@@ -157,12 +157,14 @@ class PhysicalResidency:
         self.grown_bytes += total
         return total
 
-    def reclaim(self, required, eligible=None):
+    def reclaim(self, required, eligible=None, *, already_fenced=False):
         """Retire mapped pages outside ``required``.
 
         ``eligible`` optionally narrows retirement to a page subset, so the
         background reclaimer can release bounded chunks while the engine keeps
         growing the required set. Omitted, every unowned page retires.
+        ``already_fenced`` skips the in-lock ``synchronize()`` when the caller
+        already fenced prior device work off-lock and re-validated ``required``.
         """
         required = self._validate(required)
         if eligible is not None:
@@ -177,11 +179,12 @@ class PhysicalResidency:
         if not retiring:
             return 0
         # CPU lifetime updates do not complete prior eager or graph kernels.
-        try:
-            self.synchronize()
-        except Exception:
-            self.poisoned = True
-            raise
+        if not already_fenced:
+            try:
+                self.synchronize()
+            except Exception:
+                self.poisoned = True
+                raise
         transaction = 'residency-' + uuid4().hex
         prepared = []
         try:
