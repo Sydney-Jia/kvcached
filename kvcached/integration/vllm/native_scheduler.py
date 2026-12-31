@@ -1068,8 +1068,11 @@ class NativeResidencyScheduler(Scheduler):
                             pass
                 _reclaim_th = (768 << 20) if _snap[0] < (25 << 30) else (1024 << 20)
                 _urgent_peer = bool(native_gate.peer_release_pending() or native_gate.shrink_request() is not None)
+                _free_now_rc = native_gate.device_free_bytes()
+                _dev_low = (_free_now_rc is not None and _free_now_rc < (2560 << 20))
+                _headroom_rc = int(_snap[0]) - int(_snap[1])
                 _now_rc = time.monotonic()
-                if (self.waiting or self.running) and ((_snap[0] - _snap[1]) < _reclaim_th or _urgent_peer):
+                if (self.waiting or self.running) and (_urgent_peer or _dev_low or _headroom_rc < _reclaim_th):
                     if (_now_rc - getattr(self, '_last_reclaim_ts', 0.0)) >= 0.5:
                         self._last_reclaim_ts = _now_rc
                         try:
@@ -1086,16 +1089,20 @@ class NativeResidencyScheduler(Scheduler):
                 _running = getattr(self, 'running', None) or []
                 if os.getenv('KVCACHED_NATIVE_PHYS_GUARD', '1') != '0' and os.getenv('KVCACHED_NATIVE_ROLE', '') == 'llm':
                     _preempt_floor = (768 << 20) if _tight else (1024 << 20)
-                    if len(_running) > 1 and _headroom < _preempt_floor:
+                    _free_now_p = native_gate.device_free_bytes()
+                    _need_preempt_check = (_headroom < _preempt_floor) or (_free_now_p is not None and _free_now_p < (2048 << 20))
+                    if len(_running) > 1 and _need_preempt_check:
                         try:
                             self._release_cold_prefix(limit=64)
                             native_gate.reclaim_idle()
                             self._last_reclaim_ts = time.monotonic()
                             _snap = native_gate.physical_budget_snapshot() or _snap
                             _headroom = int(_snap[0]) - int(_snap[1])
+                            _free_now_p = native_gate.device_free_bytes()
+                            _need_preempt_check = (_headroom < _preempt_floor) or (_free_now_p is not None and _free_now_p < (1024 << 20))
                         except Exception:
                             pass
-                    if len(_running) > 1 and _headroom < _preempt_floor:
+                    if len(_running) > 1 and _need_preempt_check:
                         _max_p = 2 if _headroom < (768 << 20) else 1
                         _preempted = 0
                         while len(_running) > 1 and _preempted < _max_p:
@@ -1321,9 +1328,11 @@ class NativeResidencyScheduler(Scheduler):
                         # enough, and each cold prefix eviction costs a
                         # recompute later.
                         owns_prefix = self._connector_owns_prefix_cache()
-                        if not owns_prefix and (native_gate.pressure() or peer):
+                        _idle_free = native_gate.device_free_bytes()
+                        _real_pressure = (_idle_free is not None and _idle_free < (2560 << 20))
+                        if not owns_prefix and (peer or _real_pressure):
                             native_gate.reclaim_idle()
-                        if not owns_prefix and (native_gate.pressure() or peer):
+                        if not owns_prefix and (peer or _real_pressure):
                             # Cold prefixes still own their pages here.
                             self._release_cold_prefix(limit=limit)
                 elif shrink is not None:
@@ -1334,7 +1343,7 @@ class NativeResidencyScheduler(Scheduler):
                     # intact.
                     self._apply_shrink(shrink, limit)
                 elif (not self._connector_owns_prefix_cache()
-                      and (peer or native_gate.pressure(0.9))):
+                      and (peer or ((native_gate.device_free_bytes() or (1 << 60)) < (2560 << 20)))):
                     # Near the wall with no idle point: evicting cold prefixes
                     # is fence-free, and the worker's rejection path reclaims.
                     self._release_cold_prefix(limit=limit)
