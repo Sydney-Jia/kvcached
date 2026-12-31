@@ -12,6 +12,7 @@ the prefix blocks whose pages retirement is allowed to release.
 import hashlib
 import json
 import os
+import threading
 import time
 
 _arena = None
@@ -454,8 +455,12 @@ def reclaim_idle():
         collect = getattr(_owners, 'collect_completed', None)
         if callable(collect):
             collect()
+        urgent = bool(peer_release_pending() or shrink_request() is not None)
+        spare_b = 0 if urgent else max(
+            0, int(os.getenv('KVCACHED_NATIVE_SPARE_BYTES', '0') or 0))
         reclaimed = int(
-            _arena.transition(_owners.required_pages())['reclaimed_bytes'])
+            _arena.transition(
+                _owners.required_pages(), spare_bytes=spare_b)['reclaimed_bytes'])
     except Exception as error:
         print('KVCACHED_NATIVE_IDLE_RECLAIM_FAILED ' + repr(error)[:200],
               flush=True)
@@ -601,6 +606,60 @@ def ensure_blocks(block_ids):
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+_prefetch_lock = threading.Lock()
+_prefetch_event = threading.Event()
+_prefetch_pending = None
+_prefetch_thread = None
+_prefetch_bytes_total = 0
+
+
+def _bg_prefetch_loop():
+    global _prefetch_pending, _prefetch_bytes_total
+    while True:
+        _prefetch_event.wait()
+        _prefetch_event.clear()
+        with _prefetch_lock:
+            block_ids = _prefetch_pending
+            _prefetch_pending = None
+        if not block_ids or _arena is None or _owners is None:
+            continue
+        # Map 2 blocks per micro-batch so _arena._lock is never held long
+        # and peer shrink/wake aborts immediately between batches.
+        for i in range(0, len(block_ids), 2):
+            if peer_release_pending() or shrink_request() is not None:
+                break
+            snap = physical_budget_snapshot()
+            if snap is not None and (int(snap[0]) - int(snap[1])) < (2048 << 20):
+                break
+            batch = block_ids[i:i + 2]
+            try:
+                wanted = {key: set() for key in _arena.residency.storages}
+                for key, offsets in _block_pages(batch).items():
+                    if key in wanted:
+                        wanted[key].update(offsets)
+                mapped = _arena.prefetch(wanted)
+                if mapped:
+                    _prefetch_bytes_total += int(mapped)
+            except Exception:  # noqa: BLE001
+                break
+
+
+def prefetch_blocks_async(block_ids):
+    """Non-blocking hint to pre-map free blocks in parallel with NPU compute."""
+    global _prefetch_pending, _prefetch_thread
+    if _arena is None or _owners is None or not block_ids:
+        return
+    if peer_release_pending() or shrink_request() is not None:
+        return
+    with _prefetch_lock:
+        _prefetch_pending = list(block_ids)
+        if _prefetch_thread is None or not _prefetch_thread.is_alive():
+            _prefetch_thread = threading.Thread(
+                target=_bg_prefetch_loop, name='kvcached-bg-prefetch', daemon=True)
+            _prefetch_thread.start()
+        _prefetch_event.set()
 
 
 def drop_offloaded(block_ids):

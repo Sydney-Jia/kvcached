@@ -68,7 +68,7 @@ class NativeResidencyScheduler(Scheduler):
                 self._wake_reserve_bytes = int(os.getenv(
                     'KVCACHED_NATIVE_WAKE_RESERVE_BYTES', str(39 << 30)))
                 self._seq_kv_bytes = max(1, int(os.getenv(
-                    'KVCACHED_NATIVE_SEQ_KV_BYTES', str(1536 << 20))))
+                    'KVCACHED_NATIVE_SEQ_KV_BYTES', str(768 << 20))))
                 self._budget_margin_bytes = int(os.getenv(
                     'KVCACHED_NATIVE_BUDGET_MARGIN_BYTES', str(2 << 30)))
             except ValueError:
@@ -798,7 +798,7 @@ class NativeResidencyScheduler(Scheduler):
                 return logical_free
             budget, charged, inst_charged = snap
             peer_charged = max(0, charged - inst_charged)
-            eff_margin = (1536 << 20) if budget < (25 << 30) else margin_bytes
+            eff_margin = (768 << 20) if budget < (25 << 30) else margin_bytes
             my_budget = max(0, budget - peer_charged - eff_margin)
             active_blocks = max(0, (total_blocks - 1) - logical_free)
             if active_blocks == 0:
@@ -850,13 +850,13 @@ class NativeResidencyScheduler(Scheduler):
 
         if hasattr(self.kv_cache_manager, 'allocate_slots') and not getattr(self.kv_cache_manager, '_kvc_step_phys_guard', False):
             orig_alloc_slots = self.kv_cache_manager.allocate_slots
-            torch_floor = int(os.getenv('KVCACHED_NATIVE_TORCH_FLOOR_BYTES', str(1536 << 20)))
+            torch_floor = int(os.getenv('KVCACHED_NATIVE_TORCH_FLOOR_BYTES', str(768 << 20)))
             step_margin = int(os.getenv('KVCACHED_NATIVE_STEP_GUARD_MARGIN_MB', '512')) << 20
 
             def _compute_step_room():
                 snap = native_gate.physical_budget_snapshot()
                 free_now = native_gate.device_free_bytes()
-                eff_sm = (1536 << 20) if (snap is not None and snap[0] < (25 << 30)) else step_margin
+                eff_sm = (768 << 20) if (snap is not None and snap[0] < (25 << 30)) else step_margin
                 ledger_room = max(0, snap[0] - snap[1] - eff_sm) if snap is not None else (1 << 60)
                 device_room = max(0, free_now - torch_floor - step_margin) if free_now is not None else (1 << 60)
                 return min(ledger_room, device_room), ledger_room, device_room
@@ -1066,7 +1066,7 @@ class NativeResidencyScheduler(Scheduler):
                             os.replace(_tmp_path, _st_path)
                         except Exception:
                             pass
-                _reclaim_th = (1536 << 20) if _snap[0] < (25 << 30) else (1024 << 20)
+                _reclaim_th = (768 << 20) if _snap[0] < (25 << 30) else (1024 << 20)
                 _urgent_peer = bool(native_gate.peer_release_pending() or native_gate.shrink_request() is not None)
                 _now_rc = time.monotonic()
                 if (self.waiting or self.running) and ((_snap[0] - _snap[1]) < _reclaim_th or _urgent_peer):
@@ -1085,7 +1085,7 @@ class NativeResidencyScheduler(Scheduler):
                 _headroom = int(_snap[0]) - int(_snap[1])
                 _running = getattr(self, 'running', None) or []
                 if os.getenv('KVCACHED_NATIVE_PHYS_GUARD', '1') != '0' and os.getenv('KVCACHED_NATIVE_ROLE', '') == 'llm':
-                    _preempt_floor = (1536 << 20) if _tight else (1024 << 20)
+                    _preempt_floor = (768 << 20) if _tight else (1024 << 20)
                     if len(_running) > 1 and _headroom < _preempt_floor:
                         try:
                             self._release_cold_prefix(limit=64)
@@ -1129,7 +1129,7 @@ class NativeResidencyScheduler(Scheduler):
                 # Native MRv2-safe admission valve: pause or pace new admissions by live physical headroom
                 _cfg_max = getattr(self, '_configured_max_num_seqs', None)
                 if _cfg_max is not None and hasattr(self, 'max_num_active_reqs'):
-                    _valve_th = (1536 << 20) if _tight else (1024 << 20)
+                    _valve_th = (768 << 20) if _tight else (1024 << 20)
                     if _urgent_peer and os.getenv('KVCACHED_NATIVE_ROLE', '') == 'llm':
                         self.max_num_active_reqs = max(1, len(_running))
                     elif _tight and os.getenv('KVCACHED_NATIVE_PHYS_GUARD', '1') != '0' and os.getenv('KVCACHED_NATIVE_ROLE', '') == 'llm':
@@ -1196,6 +1196,34 @@ class NativeResidencyScheduler(Scheduler):
             # Predicted map-only work for the next step runs on the admission's
             # prefetch thread while this step executes; it never blocks here.
             admission.pipeline_prepare()
+        elif (native_gate.installed()
+              and os.getenv('KVCACHED_NATIVE_PREFETCH_BG', '0') == '1'
+              and os.getenv('KVCACHED_NATIVE_ROLE', '') == 'llm'):
+            _now_pf = time.monotonic()
+            if (_now_pf - getattr(self, '_last_bg_prefetch_ts', 0.0)) >= 0.25:
+                self._last_bg_prefetch_ts = _now_pf
+                _pf_snap = native_gate.physical_budget_snapshot()
+                if (_pf_snap is not None
+                        and (int(_pf_snap[0]) - int(_pf_snap[1])) > (2560 << 20)
+                        and not native_gate.peer_release_pending()
+                        and native_gate.shrink_request() is None):
+                    try:
+                        _pool = self.kv_cache_manager.coordinator.block_pool
+                        _q = getattr(_pool, 'free_block_queue', None)
+                        if _q is not None:
+                            _cands = []
+                            _b = _q.fake_free_list_head.next_free_block
+                            _tail = _q.fake_free_list_tail
+                            _scanned = 0
+                            while _b is not None and _b is not _tail and len(_cands) < 8 and _scanned < 64:
+                                _scanned += 1
+                                if not getattr(_b, 'is_null', False) and native_gate.unmapped_bytes_for_blocks([_b.block_id]) > 0:
+                                    _cands.append(_b.block_id)
+                                _b = _b.next_free_block
+                            if _cands:
+                                native_gate.prefetch_blocks_async(_cands)
+                    except Exception:
+                        pass
         if admission is None:
             idle = not output.total_num_scheduled_tokens
             if self._gate_rpc is not None:
