@@ -31,10 +31,10 @@ class PageGeometry:
         identities = {}
         groups = tuple(first.groups)
         for block in range(self.num_blocks):
-            pages = first.pages_for(((groups[0], block),))
-            if any(first.pages_for(((group, block),)) != pages
-                   for group in groups[1:]):
-                raise ValueError('Cache groups need identical block-to-page projections')
+            # Hybrid/multi-group models (e.g. GDN + Full-Attention) map each
+            # group to distinct layer offsets with the same block-to-page
+            # grouping; project the union across all groups.
+            pages = first.pages_for(tuple((group, block) for group in groups))
             projected = []
             for key, offsets in pages.items():
                 for offset in sorted(offsets):
