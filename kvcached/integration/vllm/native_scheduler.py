@@ -850,7 +850,7 @@ class NativeResidencyScheduler(Scheduler):
 
         if hasattr(self.kv_cache_manager, 'allocate_slots') and not getattr(self.kv_cache_manager, '_kvc_step_phys_guard', False):
             orig_alloc_slots = self.kv_cache_manager.allocate_slots
-            torch_floor = int(os.getenv('KVCACHED_NATIVE_TORCH_FLOOR_BYTES', str(768 << 20)))
+            torch_floor = int(os.getenv('KVCACHED_NATIVE_TORCH_FLOOR_BYTES', str(1536 << 20)))
             step_margin = int(os.getenv('KVCACHED_NATIVE_STEP_GUARD_MARGIN_MB', '512')) << 20
 
             def _compute_step_room():
