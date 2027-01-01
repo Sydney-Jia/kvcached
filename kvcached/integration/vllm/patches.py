@@ -1296,7 +1296,60 @@ class EngineCorePatch(VersionAwarePatch, BasePatch):
         init_patched = self.patch_engine_init(engine_mod)
         lifetime_patched = self.patch_async_batch_lifetime(engine_mod)
         shutdown_patched = self.patch_engine_shutdown(engine_mod)
-        return init_patched and lifetime_patched and shutdown_patched
+        sleep_patched = self.patch_engine_sleep(engine_mod)
+        return (init_patched and lifetime_patched and shutdown_patched
+                and sleep_patched)
+
+    @version_range(VLLM_ALL_RANGE)
+    def patch_engine_sleep(self, engine_mod: types.ModuleType) -> bool:
+        """Keep the prefix cache across sleep when the arena owns the KV pages.
+
+        vLLM's sleep(level >= 1) hard-codes clear_cache=True. With the native
+        arena the KV pages survive the weight offload (only the weights are
+        offloaded), so clearing the prefix hashes throws away reuse for no
+        memory gain. Opt in with KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP=1.
+        """
+        EngineCore = self._get_target_class(engine_mod)
+        if EngineCore is None:
+            return False
+        original_sleep = getattr(EngineCore, "sleep", None)
+        if original_sleep is None:
+            return True
+        if self._is_already_patched(original_sleep, "sleep"):
+            return True
+
+        keep_marker = os.path.join(
+            os.getenv('KVCACHED_NATIVE_HANDOFF_DIR', '/dev/shm'),
+            'kvcached-native-keep-prefix')
+
+        def _keep_prefix():
+            # File marker as well as the env: the engine core's environment
+            # is not guaranteed to carry optional integration knobs.
+            return (os.getenv('KVCACHED_NATIVE_KEEP_PREFIX_ON_SLEEP') == '1'
+                    or os.path.exists(keep_marker))
+
+        def _patched_sleep(engine, level: int = 1, mode: Any = "abort"):
+            keep = _keep_prefix()
+            print('KVCACHED_SLEEP_KEEP level=%s keep=%s' % (level, keep),
+                  flush=True)
+            if level < 1 or not keep:
+                return original_sleep(engine, level, mode)
+            original_pause = engine.pause_scheduler
+
+            def _pause(mode: Any = "abort", clear_cache: bool = True):
+                return original_pause(mode=mode, clear_cache=False)
+
+            engine.pause_scheduler = _pause
+            try:
+                return original_sleep(engine, level, mode)
+            finally:
+                engine.pause_scheduler = original_pause
+
+        self._mark_as_patched(_patched_sleep, "sleep")
+        EngineCore.sleep = _patched_sleep
+        self.logger.info(
+            "Patched EngineCore.sleep for prefix retention on opt-in")
+        return True
 
     @version_range(VLLM_ALL_RANGE)
     def patch_engine_init(self, engine_mod: types.ModuleType) -> bool:

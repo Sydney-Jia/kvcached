@@ -150,6 +150,20 @@ inline status_t mem_map(void *ptr, size_t size, size_t offset,
 inline status_t mem_unmap(void *ptr, size_t /*size*/) {
   return aclrtUnmapMem(ptr);
 }
+// Shareable physical memory. CANN maps a whole allocation at offset 0 only, so
+// a shared region is always handed over as one contiguous mapping. The
+// exporting process disables the PID whitelist; an import from a process on
+// the same device then succeeds without extra registration.
+inline status_t mem_export_shareable(allocation_handle_t handle,
+                                     uint64_t *shareable) {
+  return aclrtMemExportToShareableHandle(
+      handle, ACL_MEM_HANDLE_TYPE_NONE,
+      ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION, shareable);
+}
+inline status_t mem_import_shareable(uint64_t shareable, int device,
+                                     allocation_handle_t *handle) {
+  return aclrtMemImportFromShareableHandle(shareable, device, handle);
+}
 inline status_t set_access(void * /*ptr*/, size_t /*size*/,
                            const access_desc_t *desc, size_t count) {
   // aclrtMapMem grants access on the allocating device. aclrtMemSetAccess is

@@ -64,6 +64,14 @@ public:
   bool abort_prepared_map(const std::string &transaction_id);
   bool has_prepared_map(const std::string &transaction_id) const;
   bool unmap_from_kv_tensors(const std::vector<offset_t> &offsets);
+  // External regions: import a shared allocation from another process and map
+  // it, as one unit, over a contiguous KV byte range. Region pages are not
+  // individually map/unmappable.
+  int64_t import_shareable_region(uint64_t shareable, size_t size);
+  bool map_external_region(offset_t offset, int64_t token);
+  bool unmap_external_region(offset_t offset);
+  bool release_imported_region(int64_t token);
+  bool is_external_region(offset_t offset);
   bool prepare_unmap_from_kv_tensors(const std::vector<offset_t> &offsets,
                                      const std::string &transaction_id);
   bool commit_unmap_from_kv_tensors(const std::string &transaction_id);
@@ -212,6 +220,13 @@ private:
   std::unordered_map<std::string, UnmapTransactionOutcome>
       finalized_unmap_transactions_;
   std::deque<std::string> finalized_unmap_order_;
+  // Imported shareable allocations, keyed by the token handed to Python.
+  struct ImportedRegion {
+    gpu_vmm::allocation_handle_t handle = nullptr;
+    size_t size = 0;
+  };
+  std::unordered_map<int64_t, ImportedRegion> imported_regions_;
+  int64_t next_import_token_ = 1;
 };
 
 } // namespace kvcached

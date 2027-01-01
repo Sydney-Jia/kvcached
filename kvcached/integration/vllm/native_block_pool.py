@@ -110,6 +110,16 @@ class NativeBlockPoolMixin:
             if self.enable_prefix_cache:
                 self._remove_evictable(block.block_id)
 
+    def _maybe_evict_cached_block(self, block: Any) -> bool:
+        # The block's pages are about to be reassigned; a host copy keyed by
+        # this identity would restore a different prefix into them.
+        try:
+            from kvcached.integration.vllm import native_gate
+            native_gate.drop_offloaded([block.block_id])
+        except Exception:  # noqa: BLE001
+            pass
+        return self._native_block_pool._maybe_evict_cached_block(self, block)
+
     def free_blocks(self, ordered_blocks: Iterable[Any], prepend: bool = False) -> None:
         if self.enable_prefix_cache:
             # Retains the existing LRU/page-aware policy, including cache caps.

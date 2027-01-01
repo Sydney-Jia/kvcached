@@ -42,6 +42,7 @@ commit_prepared_map = _C.commit_prepared_map
 abort_prepared_map = _C.abort_prepared_map
 has_prepared_map = _C.has_prepared_map
 physical_budget_state = _C.physical_budget_state
+vmm_retire_stats = _C.vmm_retire_stats
 set_instance_budget_limit = _C.set_instance_budget_limit
 set_kv_demand = _C.set_kv_demand
 kv_reclaim = _C.kv_reclaim

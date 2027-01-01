@@ -34,6 +34,7 @@
 #include "ftensor.hpp"
 #include "gpu_utils.hpp"
 #include "page.hpp"
+#include "retire_stats.hpp"
 #include "transaction_error.hpp"
 
 namespace kvcached {
@@ -948,9 +949,89 @@ bool FTensorAllocator::unmap_from_kv_tensors(
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// External (shared) regions.
+//
+// A region is one physical allocation owned by another process, mapped as a
+// whole over a contiguous KV byte range. CANN cannot map a sub-range at a
+// nonzero offset, so the region is atomic: pages inside it never enter the
+// per-page ledger and the shrink path must return the region as a unit.
+// ---------------------------------------------------------------------------
+
+int64_t FTensorAllocator::import_shareable_region(uint64_t shareable,
+                                                  size_t size) {
+  std::unique_lock<std::mutex> lock(mtx_);
+  if (num_layers_ == 0)
+    throw std::logic_error("import a region before KV tensors are created");
+  if (size == 0 || size % page_size_ != 0)
+    throw std::invalid_argument("region size must be a positive page multiple");
+#if defined(KVCACHED_USE_ASCEND)
+  gpu_vmm::allocation_handle_t handle = nullptr;
+  auto status = gpu_vmm::mem_import_shareable(
+      shareable, static_cast<int>(resolve_device_index(dev_)), &handle);
+  if (!gpu_vmm::is_success(status))
+    throw std::runtime_error("shareable region import failed: " +
+                             std::string(gpu_vmm::error_string(status)));
+#else
+  throw std::runtime_error("shareable regions require the Ascend backend");
+#endif
+  const int64_t token = next_import_token_++;
+  imported_regions_[token] = ImportedRegion{handle, size};
+  return token;
+}
+
+bool FTensorAllocator::map_external_region(offset_t offset, int64_t token) {
+  std::unique_lock<std::mutex> lock(mtx_);
+  auto found = imported_regions_.find(token);
+  if (found == imported_regions_.end())
+    throw std::invalid_argument("unknown imported region token");
+  auto targets = mapping_targets_({offset});
+  if (targets.size() != 1)
+    throw std::logic_error(
+        "external regions require a single unified KV tensor");
+  auto [tensor, target] = targets.front();
+  if (tensor->is_external_region(target))
+    throw std::invalid_argument("region already mapped at this offset");
+  return tensor->attach_external_region(target, found->second.size,
+                                        found->second.handle);
+}
+
+bool FTensorAllocator::unmap_external_region(offset_t offset) {
+  std::unique_lock<std::mutex> lock(mtx_);
+  auto targets = mapping_targets_({offset});
+  if (targets.size() != 1)
+    throw std::logic_error(
+        "external regions require a single unified KV tensor");
+  auto [tensor, target] = targets.front();
+  if (!tensor->is_external_region(target))
+    return false;
+  return tensor->detach_external_region(target);
+}
+
+bool FTensorAllocator::is_external_region(offset_t offset) {
+  std::unique_lock<std::mutex> lock(mtx_);
+  auto targets = mapping_targets_({offset});
+  if (targets.size() != 1)
+    return false;
+  auto [tensor, target] = targets.front();
+  return tensor->is_external_region(target);
+}
+
+bool FTensorAllocator::release_imported_region(int64_t token) {
+  std::unique_lock<std::mutex> lock(mtx_);
+  // Dropping the import record is safe only after every mapping is gone; the
+  // owner keeps the allocation alive. The ACL release semantics for imported
+  // handles are verified separately before this is used in a borrow cycle.
+  return imported_regions_.erase(token) > 0;
+}
+
 bool FTensorAllocator::prepare_unmap_from_kv_tensors(
     const std::vector<offset_t> &offsets, const std::string &transaction_id) {
+  ScopedStat prepare_total(retire_stats().prepare_total_ns);
+  const uint64_t lock_start = now_ns();
   std::unique_lock<std::mutex> lock(mtx_);
+  retire_stats().lock_wait_ns.fetch_add(now_ns() - lock_start,
+                                        std::memory_order_relaxed);
   if (transaction_id.empty()) {
     throw std::invalid_argument("unmap transaction id must not be empty");
   }
@@ -983,7 +1064,11 @@ bool FTensorAllocator::prepare_unmap_from_kv_tensors(
 
 bool FTensorAllocator::commit_unmap_from_kv_tensors(
     const std::string &transaction_id) {
+  ScopedStat commit_total(retire_stats().commit_total_ns);
+  const uint64_t lock_start = now_ns();
   std::unique_lock<std::mutex> lock(mtx_);
+  retire_stats().lock_wait_ns.fetch_add(now_ns() - lock_start,
+                                        std::memory_order_relaxed);
   if (transaction_id.empty()) {
     throw std::invalid_argument("unmap transaction id must not be empty");
   }
@@ -1126,6 +1211,8 @@ void FTensorAllocator::release_retained_locked_(
   for (auto &mapping : retained) {
     if (mapping.page) {
       // Keep failed handles owned, including across an idempotent commit retry.
+      ScopedStat free_timer(retire_stats().phys_free_ns,
+                            &retire_stats().phys_free_ops);
       mapping.page->release();
       mapping.page.reset();
     }

@@ -106,6 +106,35 @@ class ResidencyContractTests(unittest.TestCase):
                             actual.update((address+b)//16*16 for b in range(itemsize))
                     self.assertTrue(actual <= layout.pages_for([(0,block)])["x"])
 
+    def colocated_layout(self):
+        # 16-byte pages, 12-byte blocks: block 0 covers [0,12) and block 1
+        # covers [12,24), so both own page 0.
+        return Layout([Storage("kv", 64, 16)], [
+            BlockSpan("kv", 0, 0, 12, 12, 4)])
+
+    def test_excluding_a_cold_block_keeps_a_page_a_live_block_shares(self):
+        layout = self.colocated_layout()
+        owners = Owners(layout)
+        owners.replace({"requests": [(0, 0)], "prefix": [(0, 0), (0, 1)]})
+        pages = owners.required_pages_excluding([(0, 1)])
+        self.assertEqual(pages["kv"], layout.pages_for([(0, 0)])["kv"])
+        self.assertIn(0, pages["kv"])
+
+    def test_excluding_never_drops_a_block_a_protected_owner_holds(self):
+        layout = self.colocated_layout()
+        owners = Owners(layout)
+        owners.replace({"requests": [(0, 1)]})
+        pages = owners.required_pages_excluding([(0, 1)])
+        self.assertEqual(pages["kv"], layout.pages_for([(0, 1)])["kv"])
+
+    def test_excluding_keeps_an_inflight_execution(self):
+        layout = self.colocated_layout()
+        owners = Owners(layout)
+        owners.replace({})
+        owners.begin_execution("graph:1", [(0, 2)], lambda: False)
+        pages = owners.required_pages_excluding([(0, 2)])
+        self.assertEqual(pages["kv"], layout.pages_for([(0, 2)])["kv"])
+
     def test_group_count_is_not_model_specific(self):
         for count in (1, 2, 4, 7):
             layout = Layout([Storage("x", 64, 16)], [

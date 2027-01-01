@@ -36,6 +36,7 @@ tests/test_native_capacity_worker.py
 tests/test_native_gate.py
 tests/test_native_lazy_storage.py
 tests/test_native_residency_snapshot.py
+tests/test_native_value.py
 tests/test_observability.py
 tests/test_offload_copy_pins.py
 tests/test_owner_sigterm.py
@@ -97,3 +98,4 @@ tests/test_vllm_pool_exhaustion.py
 tests/test_vllm_pp_fanout.py
 tests/test_vllm_tp_world_size.py
 tests/test_vllm_virtual_kv_capacity.py
+tests/test_weight_residency_controller.py
